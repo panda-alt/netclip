@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,10 @@ from pathlib import Path
 from netclip import config as config_mod
 
 ROOT = Path(__file__).resolve().parent.parent
+
+#: 见 `_temp_dir()`：有邻例会把 `shutil.rmtree` 换成必定失败的替身，
+#: 清理临时目录时要绕开它。
+_REAL_RMTREE = shutil.rmtree
 
 
 # ------------------------------------------------------------------ 程序目录
@@ -123,8 +128,157 @@ def test_build_script_has_the_flags_that_matter():
         assert "--add-data" in cmd, onefile
         assert "--noupx" in cmd, onefile
         assert "--noconsole" not in cmd and "--windowed" not in cmd, onefile
+        assert "--icon" in cmd, "打包没带上图标"
         assert module.artifact_path(onefile).name == (
             "netclip.exe" if onefile else "netclip"
+        )
+
+
+def test_build_excludes_pywin32():
+    """netclip 一行都不用 pywin32，包里不该有它。
+
+    它之所以会被打进去，是因为**标准库**里有可选导入，而 PyInstaller 的静态
+    分析会跟进去（`logging/handlers.py` 的 `NTEventLogHandler`、
+    `distutils/msvccompiler.py`）。不排除就会多出
+    `win32\\win32api.pyd`、`win32\\win32evtlog.pyd`、
+    `pywin32_system32\\pywintypes310.dll` —— 除了体积，更糟的是让人以为
+    netclip 依赖 pywin32，和"零依赖、复制过去就能跑"的定位自相矛盾。
+    """
+    module = _build_module()
+    cmd = module.pyinstaller_command(onefile=False)
+    excluded = {
+        cmd[i + 1] for i, token in enumerate(cmd) if token == "--exclude-module"
+    }
+    for name in ("win32api", "win32evtlog", "pywintypes"):
+        assert name in excluded, "没有排除 %s" % name
+
+
+def test_the_built_package_has_no_pywin32_files():
+    """构建产物里不该出现那几个文件（构建过才有意义，没构建就跳过）。"""
+    if sys.platform != "win32":
+        return
+    dist = ROOT / "dist" / "netclip"
+    if not dist.is_dir():
+        return
+    leftovers = [
+        f
+        for f in dist.rglob("*")
+        if f.is_file()
+        and f.name.lower() in ("win32api.pyd", "win32evtlog.pyd", "pywintypes310.dll")
+    ]
+    assert not leftovers, "包里还有 pywin32 的文件: %s" % leftovers
+
+
+# ------------------------------------------------------------------ 旧产物的清理
+
+
+def _temp_dir():
+    """建一个临时目录，返回 `(路径, 清理函数)`。
+
+    运行器只提供 `monkeypatch` 一个 fixture（没有 `tmp_path`），所以这里按仓库里
+    既有的写法自己建。
+
+    清理用的是**导入时抓到的**那个 `shutil.rmtree`：有的用例会把
+    `shutil.rmtree` 换成一个必定失败的替身，替换后 `shutil.rmtree` 就删不掉东西了。
+    """
+    path = Path(tempfile.mkdtemp(prefix="netclip_dist_"))
+    return path, lambda: _REAL_RMTREE(path, ignore_errors=True)
+
+
+def test_remove_old_artifact_reports_instead_of_half_deleting(monkeypatch):
+    """删不掉旧产物时必须**抛异常**，不能吞掉继续。
+
+    真机上吃过亏：原来这里是 `shutil.rmtree(..., ignore_errors=True)`，目录被占着
+    （托盘里的 netclip.exe），它把能删的先删了（**包括用户的 config.toml**），
+    然后 PyInstaller 再删一次就报 `PermissionError`。配置没了、产物也没了，
+    报错还完全指不到原因。
+    """
+    module = _build_module()
+    monkeypatch.setattr(module.time, "sleep", lambda _s: None)
+
+    def refuse(_path, *args, **kwargs):
+        raise PermissionError(5, "拒绝访问")
+
+    root, cleanup = _temp_dir()
+    monkeypatch.setattr(module.shutil, "rmtree", refuse)
+    try:
+        target = root / "netclip"
+        target.mkdir()
+        try:
+            module.remove_old_artifact(target)
+        except OSError as exc:
+            message = str(exc)
+            assert "删不掉" in message
+            assert "netclip.exe" in message, "提示里要给出最可能的原因"
+        else:
+            raise AssertionError("删不掉却没有抛异常")
+    finally:
+        cleanup()
+
+
+def test_remove_old_artifact_is_a_noop_when_missing():
+    module = _build_module()
+    root, cleanup = _temp_dir()
+    try:
+        module.remove_old_artifact(root / "从来不存在")  # 不应抛异常
+    finally:
+        cleanup()
+
+
+def test_user_config_survives_a_rebuild():
+    """`config.toml` 必须原样活过一次重新打包。
+
+    `config.app_dir()` 在 exe 运行时返回 **exe 所在目录**，所以用户填的
+    peer_ip / peer_position / psk 就在 `dist\\netclip\\config.toml` 里，
+    而构建的第一步是把这个目录整个删掉。
+    """
+    module = _build_module()
+    root, cleanup = _temp_dir()
+    try:
+        target = root / "netclip"
+        target.mkdir()
+        config = target / "config.toml"
+        config.write_bytes(b"[security]\npsk = 'my-secret'\n")
+        (target / "netclip.exe").write_bytes(b"old")
+
+        saved = module._read_preserved(target)
+        module.remove_old_artifact(target)
+        assert not target.exists(), "旧产物应该被删干净"
+
+        target.mkdir()  # 模拟 PyInstaller 重新产出
+        assert module._write_preserved(target, saved) == ["config.toml"]
+        assert config.read_bytes() == b"[security]\npsk = 'my-secret'\n"
+    finally:
+        cleanup()
+
+
+def test_read_preserved_ignores_a_missing_config():
+    module = _build_module()
+    root, cleanup = _temp_dir()
+    try:
+        target = root / "netclip"
+        target.mkdir()
+        assert module._read_preserved(target) == {}
+        assert module._read_preserved(root / "不存在") == {}
+    finally:
+        cleanup()
+
+
+def test_icon_is_multi_size():
+    """仓库里的 `.ico` 必须是多尺寸的。
+
+    只放一张 256 的话，托盘（16）和资源管理器小图标（32/48）就靠系统临时缩放，
+    糊得看不清。尺寸由 `tools/make_icon.py` 的 `SIZES` 决定。
+    """
+    from PIL import Image
+
+    icon = ROOT / "assets" / "netclip.ico"
+    assert icon.is_file(), "缺少 assets/netclip.ico"
+    sizes = set(Image.open(icon).info.get("sizes", []))
+    for size in (16, 24, 32, 48, 64, 128, 256):
+        assert (size, size) in sizes, "图标里没有 %d 这一档: %s" % (
+            size,
+            sorted(sizes),
         )
 
 

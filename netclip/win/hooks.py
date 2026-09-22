@@ -168,14 +168,21 @@ class HookThread:
         on_event: Callable[[InputEvent], None],
         should_swallow: Callable[[InputEvent], bool],
         name: str = "netclip-hooks",
+        chain: Optional[Any] = None,
     ) -> None:
         """
         `on_event`      : 每个事件调用一次（**在钩子线程内**），必须极快，只允许入队。
         `should_swallow`: 返回 True 表示吞掉该事件，不让本机处理。
+        `chain`         : 整条链路的逐条日志（`netclip.debug.chain.ChainLog`）；
+                          None 表示不记 —— **调试模块已移除，现在恒为 None**，
+                          但下面那些 `if self.chain is not None` 的守卫还留着，
+                          所以这个参数要保留，不能只删守卫的一半。
         """
         self.on_event = on_event
         self.should_swallow = should_swallow
         self.name = name
+        #: 见上。`Session._start_input()` 会把这个参数传进来。
+        self.chain = chain
 
         self.stats = HookStats()
         self.thread_id: Optional[int] = None

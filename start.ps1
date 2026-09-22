@@ -407,12 +407,17 @@ switch ("$choice".Trim()) {
         Write-Host '  5) 托盘图标          (tray)'
         Write-Host '  6) 全局钩子          (hooks)  ← 需要你在测试期间动鼠标敲键盘'
         Write-Host '  7) 按键诊断          (keys)   ← 打印 vk/扫描码，排查"某个键不对"'
+        Write-Host '  8) 连通性            (loop)   ← 连上对端收发帧，但**不转发**输入（最安全）'
+        Write-Host '  9) 回声防护          (warpguard) ← 查"鼠标被吸住高频抖动、推不动"'
+        Write-Host ' 10) 注入识别          (inject)    ← 查"自己的注入被当成真实输入"自伤死循环'
         Write-Host ''
         $sub = Read-Host '  输入数字后回车'
         $map = @{
             '1' = @('env');        '2' = @('clipboard'); '3' = @('clip-loop');
             '4' = @('files-loop'); '5' = @('tray');      '6' = @('hooks', '--seconds', '5');
-            '7' = @('keys', '--seconds', '8')
+            '7' = @('keys', '--seconds', '8');
+            '8' = @('loop', '--seconds', '10');
+            '9' = @('warpguard');  '10' = @('inject')
         }
         $key = "$sub".Trim()
         if (-not $map.ContainsKey($key)) { Write-Warn2 '没选，退出。'; exit 0 }

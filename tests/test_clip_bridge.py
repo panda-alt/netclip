@@ -367,6 +367,47 @@ def test_hdrop_is_still_sent_but_shell_idlist_is_not():
     assert "CF_HDROP" not in SHELL_PATH_FORMATS
 
 
+def test_built_file_clipboard_writes_no_shell_idlist():
+    """**回归测试**：给本地文件拼剪贴板时**只能**写这两个格式。
+
+    真机上踩过两次，方向相反，所以这里正反都钉住：
+
+      * **不写 `Shell IDList Array`。** 一度怀疑"只写 CF_HDROP 粘贴不了"，于是用
+        本地 PIDL 重建 `CIDA` —— 结果**资源管理器的粘贴直接崩掉重启**（对照实验：
+        加它之前只是"什么都不发生"，不崩）。所以这条路是明确废弃的。
+      * **必须写 `Preferred DropEffect = COPY`（4 字节）** —— 缺了它 Shell 会
+        拒绝执行粘贴，表现为按 Ctrl+V 毫无反应。
+
+    这个函数原先**一个用例都没有**，所以它里面引用了一个根本不存在
+    （`SHELL_IDLIST_FORMAT`）的名字也没人发现 —— 一直要等用户真的复制一个文件过来，
+    才会在"文件已就位、正在放入剪贴板"那一步抛 NameError，文件也就粘贴不了。
+    """
+    import os
+    import tempfile
+
+    from netclip.win import clipboard as cb
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "待粘贴的文件.txt")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("x")
+
+        items = cb.build_file_clipboard_items([path])
+        names = [item.name for item in items]
+
+        assert names == [cb.HDROP_FORMAT, cb.PREFERRED_DROPEFFECT_FORMAT], (
+            "文件剪贴板只该有这两个格式，实际: %s" % names
+        )
+        assert "Shell IDList Array" not in names, "不要自己造 Shell IDList Array（会崩资源管理器）"
+
+        hdrop = next(item for item in items if item.name == cb.HDROP_FORMAT)
+        assert cb.parse_hdrop_paths(hdrop.data) == [path], "路径要能原样解析回来"
+
+        effect = next(item for item in items if item.name == cb.PREFERRED_DROPEFFECT_FORMAT)
+        assert len(effect.data) == 4, "Preferred DropEffect 必须是 4 字节 DWORD"
+        assert int.from_bytes(effect.data, "little") == cb.DROPEFFECT_COPY
+
+
 # ------------------------------------------------- 文件落地与剪贴板帧的时序
 
 

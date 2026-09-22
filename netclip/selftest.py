@@ -29,6 +29,48 @@ def _ok(condition: bool, text: str) -> bool:
     return condition
 
 
+def _other_instance_running(cfg=None) -> "List[int]":
+    """本机上有没有**别的 netclip 实例**在跑（按三个端口试连）。
+
+    为什么自检要关心这个：`clipboard` / `clip-loop` / `files-loop` 都会往**系统
+    剪贴板**里写东西，而正在运行的 netclip 会把它当成一次真实复制**同步到对端**。
+    真机上撞过一次：`files-loop` 把自己的临时文件路径放上剪贴板，旁边那个 netclip
+    立刻开始往对端传这几个文件，然后自检清理了临时目录 —— 对端日志里就是一句
+    莫名其妙的 `FileNotFoundError`，而那是自检自己造成的。
+    """
+    import socket
+
+    ports = []
+    try:
+        if cfg is None:
+            from .config import find_config, load
+
+            cfg = load(find_config(None))
+        ports = [cfg.network.listen_port, cfg.network.clip_port, cfg.network.file_port]
+    except Exception:  # pragma: no cover - 配置读不出来时用默认端口兜底
+        ports = [24800, 24801, 24802]
+
+    busy = []
+    for port in ports:
+        probe = socket.socket()
+        probe.settimeout(0.2)
+        try:
+            if probe.connect_ex(("127.0.0.1", int(port))) == 0:
+                busy.append(int(port))
+        finally:
+            probe.close()
+    return busy
+
+
+def _warn_if_other_instance(busy: "List[int]") -> None:
+    if not busy:
+        return
+    print("  [注意] 检测到本机已有 netclip 在监听 %s —— 正在运行的实例会把这个自检" % busy)
+    print("         写进剪贴板的内容当成一次真实复制同步给对端（自检放在剪贴板上的临时")
+    print("         路径会被真的传过去，然后因为临时目录被清掉而报 FileNotFoundError）。")
+    print("         要干净地跑这个自检，先退出那个实例；或者只当它是个提示。")
+
+
 def cmd_warpguard(args: argparse.Namespace) -> int:
     """验证"我们自己移动光标"不会产生被转发的移动事件。
 
@@ -98,75 +140,6 @@ def cmd_warpguard(args: argparse.Namespace) -> int:
 
     print("\n结果:", "全部通过" if passed else "存在失败项")
     return 0 if passed else 1
-
-
-def cmd_loopback_guard(args: argparse.Namespace) -> int:
-    """验证"自己移动光标"不会产生被转发的移动事件。
-
-    这个检查针对的是一类**必须**避免的设计缺陷：`SetCursorPos` 会让系统发出
-    一条**不带注入标志**的 `WM_MOUSEMOVE`。如果钩子把它当成用户输入上报，
-    两台机器就会互相把对方的位移转发回去：
-
-        A 让 B 挪光标 -> B 的钩子产生真实移动事件 -> B 转发给 A
-          -> A 注入位移 -> A 的钩子产生真实移动事件 -> A 又转发给 B ...
-
-    现象是"鼠标被吸在一个位置高频抖动、完全推不动"。修复靠的是
-    `HookThread.ignore_next_move()` 开一个很短的时间窗，把这类事件丢掉。
-
-    这里用一个可注入的计数器做端到端验证：移动光标前记录"上报的移动事件数"，
-    移动后确认没有增加。
-    """
-    from .win import winapi as w
-    from .win.hooks import MOVE, HookThread, InputEvent
-
-    print("=== 自身移动光标的回声防护自检 ===")
-    events = {"sent": 0, "moves": 0}
-
-    def on_event(event: InputEvent) -> None:
-        events["sent"] += 1
-        if event.kind == MOVE:
-            events["moves"] += 1
-
-    hook = HookThread(on_event, lambda _e: False, name="netclip-loopguard")
-    if not hook.start():
-        return 1
-
-    try:
-        import time
-
-        time.sleep(0.3)
-        try:
-            cx, cy = w.get_cursor_pos()
-        except w.WinApiError:
-            cx, cy = 100, 100
-
-        for label, (tx, ty) in (
-            ("第一次", (max(0, cx - 120), cy)),
-            ("第二次", (min(4000, cx + 90), cy)),
-            ("第三次", (cx, max(0, cy - 70))),
-        ):
-            before = events["moves"]
-            # 模拟 Session._warp_cursor 的动作：SetCursorPos + 开忽略窗
-            w.check(w.user32.SetCursorPos(int(tx), int(ty)), "SetCursorPos")
-            hook.reset_mouse_tracking()
-            hook.ignore_next_move()
-            time.sleep(0.25)
-            after = events["moves"]
-            _ok(
-                after == before,
-                "%s SetCursorPos 后没有上报任何移动事件（%d -> %d）" % (label, before, after),
-            )
-
-        _ok(
-            hook.stats.warp_settle_skipped >= 1,
-            "忽略窗口确实拦下了事件（%d 条）" % hook.stats.warp_settle_skipped,
-        )
-        print("  钩子统计: %s" % hook.stats.summary())
-    finally:
-        hook.stop()
-
-    print("\n结果: 通过" if True else "")
-    return 0
 
 
 def _setup_console() -> None:
@@ -495,6 +468,7 @@ def cmd_clip_loop(args: argparse.Namespace) -> int:
     from .win import clipboard as cb
 
     print("=== 剪贴板同步环回自检 ===")
+    _warn_if_other_instance(_other_instance_running())
     passed = True
 
     policy = SyncPolicy(
@@ -664,6 +638,7 @@ def cmd_files_loop(args: argparse.Namespace) -> int:
     from .win import clipboard as cb
 
     print("=== 文件同步环回自检 ===")
+    _warn_if_other_instance(_other_instance_running())
     passed = True
     tmp = tempfile.mkdtemp(prefix="netclip-files-")
     original = cb.capture(max_per_format=64 * 1024 * 1024)
@@ -768,14 +743,38 @@ def cmd_files_loop(args: argparse.Namespace) -> int:
             "中文文件名被正确保留",
         )
 
-        print("\n[5] 用落盘路径重建剪贴板")
-        # 模拟接收端把文件放回剪贴板的动作，然后回读验证
-        cb.write_formats([cb.make_hdrop_blob(ready)])
+        print("\n[5] 用落盘路径重建剪贴板（走生产同一条路径）")
+        #: **必须调生产代码里的 `build_file_clipboard_items`**，不能图省事自己拼一个
+        #: `make_hdrop_blob`。真机上就是这条路抛了
+        #: `NameError: SHELL_IDLIST_FORMAT`（那个函数被同名旧版本覆盖了），而自检
+        #: 因为绕开了它，一路绿灯 —— 自检不覆盖真正会崩的那段，等于没检。
+        try:
+            items = cb.build_file_clipboard_items(ready)
+            passed &= _ok(True, "构造文件剪贴板格式成功（%s）" % "、".join(i.name for i in items))
+        except Exception as exc:
+            passed &= _ok(False, "构造文件剪贴板格式失败: %r" % (exc,))
+            items = [cb.make_hdrop_blob(ready)]
+        cb.write_formats(items)
         after = cb.capture(max_per_format=1024 * 1024)
         after_item = after.by_name("CF_HDROP")
         after_paths = cb.parse_hdrop_paths(after_item.data) if after_item else []
         passed &= _ok(after_paths == ready, "剪贴板里的路径就是落盘路径")
         passed &= _ok(all(os.path.isfile(p) for p in after_paths), "这些路径都真实存在（可粘贴）")
+
+        #: `Preferred DropEffect` 缺了它（或值不对）Shell 会拒绝执行粘贴，
+        #: 现象是"按钮能点、按 Ctrl+V 毫无反应"。所以这里连值一起验。
+        effect = after.by_name(cb.PREFERRED_DROPEFFECT_FORMAT)
+        effect_value = int.from_bytes(effect.data[:4], "little") if effect and len(effect.data) >= 4 else -1
+        passed &= _ok(
+            effect_value == cb.DROPEFFECT_COPY,
+            "Preferred DropEffect = COPY(%d)，实际 %d" % (cb.DROPEFFECT_COPY, effect_value),
+        )
+        #: 落盘重建时**不该**出现 `Shell IDList Array`：自己造 CIDA 在真机上把
+        #: 资源管理器搞崩过（README ⑥），只写 CF_HDROP 才是官方背书的做法。
+        passed &= _ok(
+            after.by_name("Shell IDList Array") is None,
+            "没有自己造 Shell IDList Array",
+        )
 
         print("\n[6] 超大文件按阈值策略被拦下")
         strict = FilesTransfer(
@@ -818,8 +817,28 @@ def cmd_tray(args: argparse.Namespace) -> int:
     passed &= _ok(actual == expected, "NOTIFYICONDATAW 大小为 %d（期望 %d）" % (actual, expected))
 
     color = tray_mod.COLOR_ACTIVE
+
+    #: 真图标这条路最容易在**打包之后**静默失效：`--add-data` 少了一条，
+    #: 运行时就读不到 `.ico`，托盘悄悄退回手绘方块，界面上看不出是"坏了"。
+    icon_path = tray_mod.default_icon_path()
+    passed &= _ok(bool(icon_path), "找到图标文件 %s" % (tray_mod.ICON_RESOURCE,))
+    if icon_path:
+        print("  图标文件: %s" % icon_path)
+        base = tray_mod.load_icon_frame(icon_path, tray_mod.TrayWindow.ICON_SIZE)
+        passed &= _ok(
+            base is not None and len(base) == tray_mod.TrayWindow.ICON_SIZE ** 2 * 4,
+            "解出 %d×%d 的图标位图" % ((tray_mod.TrayWindow.ICON_SIZE,) * 2),
+        )
+    else:
+        base = None
+
     hicon = tray_mod.make_icon_hicon(color, letter="N")
     passed &= _ok(bool(hicon), "用 GDI 画出了图标句柄")
+    if base is not None:
+        hicon_base = tray_mod.make_icon_hicon(color, base=base)
+        passed &= _ok(bool(hicon_base), "带真图标画出了图标句柄")
+        if hicon_base:
+            w.user32.DestroyIcon(hicon_base)
 
     state = tray_mod.TrayState(enabled=True, input_up=True, clip_up=True, peer="selftest")
     print("  提示文本: %r" % state.tooltip())
@@ -848,77 +867,6 @@ def cmd_tray(args: argparse.Namespace) -> int:
 
     window.destroy()
     passed &= _ok(window.hwnd is None, "托盘已干净移除")
-
-    print("\n结果:", "全部通过" if passed else "存在失败项")
-    return 0 if passed else 1
-
-
-def cmd_trace_compare(args: argparse.Namespace) -> int:
-    """对比两台机器的鼠标追踪 CSV。
-
-    这是排查"鼠标被弹簧拉住"最快的一条路径：把主机的"我发了多少位移"
-    和从机的"我收了多少位移、光标实际走到哪"并排看，差异落在哪一环一目了然。
-
-    用法::
-
-        python -m netclip.selftest trace-compare A的trace.csv B的trace.csv
-    """
-    from .debug.mouse import compare_traces
-
-    print(compare_traces(args.host, args.client))
-    return 0
-
-
-def cmd_mouse_trace(args: argparse.Namespace) -> int:
-    """本地验证鼠标追踪器能把数据正确落到 CSV（不需要第二台机器）。"""
-    import csv
-    import tempfile
-    import time
-
-    from .debug.mouse import MouseTracer
-    from .win import winapi as w
-
-    print("=== 鼠标追踪器自检 ===")
-    passed = True
-
-    with tempfile.TemporaryDirectory() as tmp:
-        path = os.path.join(tmp, "trace.csv")
-        tracer = MouseTracer("host", path, sample_every=1, flush_interval=0.1, cursor_reader=w.get_cursor_pos)
-        tracer.start()
-        try:
-            tracer.host_enter(0.5, 100, 200, "remote")
-            tracer.host_move(10, 0, 500, 200, forwarded=True, mode="remote")
-            tracer.host_move(0, -5, 500, 195, forwarded=True, mode="remote")
-            tracer.client_move(10, 0, "local")
-            tracer.client_sample("test")
-            tracer.host_leave("测试", "local")
-            time.sleep(0.6)
-        finally:
-            tracer.stop()
-
-        with open(path, "r", encoding="utf-8") as fh:
-            rows = list(csv.DictReader(fh))
-
-        print("  写入 %d 行" % len(rows))
-        kinds = [r["kind"] for r in rows]
-        passed &= _ok(bool(rows), "文件非空")
-        passed &= _ok("enter" in kinds, "记录到了 enter")
-        passed &= _ok("move" in kinds, "记录到了 move")
-        passed &= _ok("sample" in kinds, "记录到了从机位置采样")
-        passed &= _ok("leave" in kinds, "记录到了 leave")
-
-        moves = [r for r in rows if r["kind"] == "move"]
-        passed &= _ok(
-            any(r["cum_dx"] != "0" for r in moves),
-            "累积位移有在累加（%s）" % [(r["cum_dx"], r["cum_dy"]) for r in moves],
-        )
-        enter = next((r for r in rows if r["kind"] == "enter"), None)
-        passed &= _ok(
-            enter is not None and enter["expect_x"] == "100" and enter["expect_y"] == "200",
-            "enter 行记录了预期位置",
-        )
-        print("  表头: %s" % ", ".join(rows[0].keys()))
-        print("  文件位置: %s" % path)
 
     print("\n结果:", "全部通过" if passed else "存在失败项")
     return 0 if passed else 1
@@ -963,6 +911,7 @@ def cmd_clipboard(args: argparse.Namespace) -> int:
     from .win import clipboard as cb
 
     print("=== netclip 剪贴板自检 ===")
+    _warn_if_other_instance(_other_instance_running())
     passed = True
 
     # 1) 读取当前剪贴板（不改动它）
@@ -1080,8 +1029,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_tray.add_argument("--seconds", type=float, default=3.0, help="图标停留时长")
     p_tray.set_defaults(func=cmd_tray)
 
-    return parser
+    #: 下面三个是"已经写好、但一直没挂进菜单"的排查工具。它们不依赖网络之外
+    #: 的任何东西，也不需要第二台机器的配合就能暴露具体的坏点，所以挂回菜单。
+    p_warp = sub.add_parser(
+        "warpguard",
+        help="验证自己 SetCursorPos 不会产生被转发的移动事件（查'鼠标被吸住抖动'）",
+    )
+    p_warp.set_defaults(func=cmd_warpguard)
 
+    p_inject = sub.add_parser(
+        "inject",
+        help="验证注入的输入被识别为'本机注入'而不是真实输入（查自伤死循环）",
+    )
+    p_inject.set_defaults(func=cmd_inject)
+
+    p_conn = sub.add_parser(
+        "loop", help="连通性自检：连上对端、收发帧，但**不转发**输入（最安全）"
+    )
+    p_conn.add_argument("--config", "-c", default=None, help="配置文件路径（默认找程序目录下的 config.toml）")
+    p_conn.add_argument("--log-level", default=None, help="覆盖日志级别: DEBUG/INFO/WARNING/ERROR")
+    p_conn.add_argument("--seconds", type=float, default=10.0, help="观察时长，默认 10 秒")
+    p_conn.set_defaults(func=cmd_loop)
+
+    return parser
 
 def main(argv: "List[str] | None" = None) -> int:
     _setup_console()

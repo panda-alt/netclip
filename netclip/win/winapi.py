@@ -257,8 +257,6 @@ NIIF_WARNING = 0x00000002
 NIIF_ERROR = 0x00000003
 NIIF_NOSOUND = 0x00000010
 
-WM_LBUTTONUP = 0x0202
-WM_RBUTTONUP = 0x0205
 WM_LBUTTONDBLCLK = 0x0203
 WM_TIMER = 0x0113
 WM_COMMAND = 0x0111
@@ -540,6 +538,11 @@ user32.DefWindowProcW.restype = LRESULT
 user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user32.RegisterClassExW.restype = wintypes.ATOM
 user32.RegisterClassExW.argtypes = [ctypes.c_void_p]
+
+#: 取一个"消息号"，用来接收资源管理器重启后广播的 `TaskbarCreated`。
+#: 消息号是运行期分配的，没有固定值 —— 每个进程各注册一次，拿到的号一样。
+user32.RegisterWindowMessageW.restype = wintypes.UINT
+user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
 user32.LoadCursorW.restype = HICON
 user32.LoadCursorW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
 user32.LoadImageW.restype = HANDLE

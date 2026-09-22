@@ -312,12 +312,6 @@ def cmd_run(args: argparse.Namespace, cfg: Config) -> int:
     if cfg.security.psk == "change-me-please":
         log.warning("security.psk 仍是默认值！请改成两台机器一致的随机字符串，否则可能连到别人的 netclip。")
 
-    # pywin32 依赖检查（部分功能会用到），失败只提示不致命
-    try:
-        import win32api  # noqa: F401
-    except ImportError:
-        log.warning("未检测到 pywin32；netclip 使用内置 ctypes 绑定，功能不受影响。")
-
     from .clipsync.factory import build_clipboard_sync, build_files_transfer
     from .core.session import Session
 

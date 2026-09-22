@@ -293,3 +293,293 @@ def test_notify_icon_data_struct_size():
     from netclip.win import winapi as w
 
     assert ctypes.sizeof(w.NOTIFYICONDATAW) == 976
+
+
+# --------------------------------------------------------------------- 图标解码
+
+
+def _pack_ico(pixels, side, alpha=True, mask=None):
+    """手工拼一个 32 位 `.ico`。
+
+    故意不走 Pillow —— 那样测的是 Pillow，不是我们的解析器。
+    `pixels` 是**自上而下**的 `(b, g, r, a)` 列表，长度 `side*side`。
+    """
+    import struct
+
+    xor = bytearray()
+    for y in range(side - 1, -1, -1):  # BMP 的像素行是自下而上存的
+        for x in range(side):
+            b, g, r, a = pixels[y * side + x]
+            xor += bytes((b, g, r, a if alpha else 0))
+
+    mask_stride = ((side + 31) // 32) * 4
+    mask_bytes = bytearray(mask_stride * side)
+    if mask:
+        for y in range(side):
+            for x in range(side):
+                if mask[y * side + x]:
+                    mask_bytes[(side - 1 - y) * mask_stride + (x >> 3)] |= 0x80 >> (x & 7)
+
+    header_size = 40
+    bitmap = struct.pack(
+        "<IiiHHIIiiII",
+        header_size,
+        side,
+        side * 2,  # ICO 里的高度是实际高度的两倍（下半是 AND 掩码）
+        1,
+        32,
+        0,
+        len(xor) + len(mask_bytes),
+        0,
+        0,
+        0,
+        0,
+    )
+    bitmap = bitmap + bytes(xor) + bytes(mask_bytes)
+
+    icon_dir = struct.pack("<HHH", 0, 1, 1)
+    entry = struct.pack("<BBBBHHII", side, side, 0, 0, 1, 32, len(bitmap), 6 + 16)
+    return icon_dir + entry + bitmap
+
+
+def _px(frame, side, x, y):
+    idx = (y * side + x) * 4
+    return tuple(frame[idx : idx + 4])
+
+
+def test_extract_icon_frame_decodes_top_down_bgra():
+    """BMP 行是自下而上存的，解析后必须是自上而下 —— 弄反了图标就上下颠倒。"""
+    from netclip.win.tray import extract_icon_frame
+
+    red, green, blue, white = (
+        (0, 0, 255, 255),
+        (0, 255, 0, 255),
+        (255, 0, 0, 255),
+        (255, 255, 255, 255),
+    )
+    data = _pack_ico([red, green, blue, white], 2)
+
+    frame = extract_icon_frame(data, 2)
+    assert frame is not None and len(frame) == 2 * 2 * 4
+    assert _px(frame, 2, 0, 0) == red, "左上角应该是源图的第一行"
+    assert _px(frame, 2, 1, 0) == green
+    assert _px(frame, 2, 0, 1) == blue
+    assert _px(frame, 2, 1, 1) == white
+
+
+def test_extract_icon_frame_scales_to_the_requested_size():
+    """尺寸对不上时必须缩放，否则 DIB 行跨度和宽度不符，画出来是斜的。"""
+    from netclip.win.tray import extract_icon_frame
+
+    red, green, blue, white = (
+        (0, 0, 255, 255),
+        (0, 255, 0, 255),
+        (255, 0, 0, 255),
+        (255, 255, 255, 255),
+    )
+    frame = extract_icon_frame(_pack_ico([red, green, blue, white], 2), 4)
+    assert frame is not None and len(frame) == 4 * 4 * 4
+    # 最近邻：2×2 放大成 4×4，每个源像素铺满 2×2
+    assert _px(frame, 4, 0, 0) == red
+    assert _px(frame, 4, 3, 0) == green
+    assert _px(frame, 4, 0, 3) == blue
+    assert _px(frame, 4, 3, 3) == white
+
+
+def test_extract_icon_frame_uses_and_mask_when_alpha_is_missing():
+    """整帧 alpha 全 0 时要用 1 位掩码补不透明度，否则图标整个看不见。"""
+    from netclip.win.tray import extract_icon_frame
+
+    opaque = (10, 20, 30, 255)
+    side = 2
+    #: 掩码里 1 = 透明；只让右下角（最后一个像素）不透明
+    frame = extract_icon_frame(
+        _pack_ico([opaque] * (side * side), side, alpha=False, mask=[1, 1, 1, 0]),
+        side,
+    )
+    assert frame is not None
+    assert _px(frame, side, 1, 1)[3] == 255, "掩码为 0 的像素应该不透明"
+    assert _px(frame, side, 0, 0)[3] == 0, "掩码为 1 的像素应该透明"
+
+
+def test_extract_icon_frame_rejects_garbage():
+    """坏文件不能让托盘挂掉 —— 返回 None，调用方退回手绘图标。"""
+    from netclip.win.tray import extract_icon_frame
+
+    assert extract_icon_frame(b"", 32) is None
+    assert extract_icon_frame(b"not an icon at all", 32) is None
+    #: 类型字段不是 1（不是图标）
+    assert extract_icon_frame(b"\x00\x00\x02\x00\x01\x00", 32) is None
+    #: 目录说有 1 项，但文件到此为止
+    assert extract_icon_frame(b"\x00\x00\x01\x00\x01\x00", 32) is None
+
+
+def test_extract_icon_frame_skips_png_frames():
+    """256×256 那一档通常是 PNG 压的。我们要的是 32，不该被它带偏。"""
+    import struct
+
+    from netclip.win.tray import extract_icon_frame
+
+    bmp = _pack_ico([(1, 2, 3, 255)] * 4, 2)[22:]  # 去掉 6+16 的头，只留 BMP 数据
+    png = b"\x89PNG\r\n\x1a\n" + b"0" * 64
+
+    bmp_offset = 6 + 32
+    png_offset = bmp_offset + len(bmp)
+    entries = struct.pack("<BBBBHHII", 2, 2, 0, 0, 1, 32, len(bmp), bmp_offset)
+    entries += struct.pack("<BBBBHHII", 0, 0, 0, 0, 1, 32, len(png), png_offset)
+
+    frame = extract_icon_frame(struct.pack("<HHH", 0, 1, 2) + entries + bmp + png, 2)
+    assert frame is not None, "PNG 那一帧应该被跳过，用 BMP 那帧"
+    assert _px(frame, 2, 0, 0) == (1, 2, 3, 255)
+
+
+def test_shipped_icon_has_a_tray_frame():
+    """仓库里那份 `.ico` 必须能解出托盘用的那一档。"""
+    from pathlib import Path
+
+    from netclip.win.tray import extract_icon_frame
+
+    root = Path(__file__).resolve().parent.parent
+    data = (root / "assets" / "netclip.ico").read_bytes()
+    for size in (16, 32, 48):
+        frame = extract_icon_frame(data, size)
+        assert frame is not None, "解不出 %d 这一档" % size
+        assert len(frame) == size * size * 4
+        assert any(frame[3::4]), "%d 这一档全透明，等于看不见" % size
+
+
+def test_default_icon_path_points_at_a_real_file():
+    from netclip.win.tray import default_icon_path
+
+    path = default_icon_path()
+    assert path and path.endswith("netclip.ico")
+
+
+def test_ring_marks_the_outer_edge_only():
+    """状态色画在外沿那一圈 —— 得保证它**不往中间爬**，否则脸就被糊了。"""
+    import ctypes
+
+    from netclip.win.tray import _paint_ring
+
+    size = 32
+    width = size // 8
+    buf = (ctypes.c_ubyte * (size * size * 4))()
+    _paint_ring(buf, size, COLOR_PAUSED)
+
+    def pixel(x, y):
+        idx = (y * size + x) * 4
+        return tuple(buf[idx : idx + 3]), buf[idx + 3]
+
+    assert pixel(0, 0)[0] == COLOR_PAUSED, "左上角要在圈上"
+    assert pixel(size - 1, size // 2)[0] == COLOR_PAUSED, "右边缘要在圈上"
+    assert pixel(width, width) == ((0, 0, 0), 0), "圈内第一格必须原样不动"
+    assert pixel(size // 2, size // 2) == ((0, 0, 0), 0), "正中（脸）必须原样不动"
+    assert pixel(0, 0)[1] == 255, "圈必须不透明"
+
+
+def test_icon_creation_accepts_a_base_image():
+    """给了底图也要能出句柄 —— 真图标 + 角标这条路径不能只有手绘那条能跑。"""
+    from netclip.win import winapi as w
+    from netclip.win.tray import extract_icon_frame, make_icon_hicon
+
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    base = extract_icon_frame((root / "assets" / "netclip.ico").read_bytes(), 32)
+    assert base is not None
+
+    hicon = make_icon_hicon(COLOR_REMOTE, base=base)
+    assert hicon, "应该能画出带底图的图标句柄"
+    w.user32.DestroyIcon(hicon)
+
+
+# --------------------------------------------------------------------- 资源管理器重启
+
+
+def _bare_window(color=COLOR_ACTIVE):
+    """造一个不做任何 Win32 调用的 TrayWindow。
+
+    `_notify_icon` 换成记账的替身，`_make_icon` 换成返回 0 —— 我们测的是
+    "什么时候该调用 Shell_NotifyIcon、调的是什么"，不是 GDI 能不能画。
+    """
+    from netclip.win import tray as tray_mod
+
+    state = TrayState(enabled=True, input_up=True, clip_up=True, peer="selftest")
+    window = tray_mod.TrayWindow(lambda: state, on_command=lambda _cmd: None)
+    sent = []
+    window.hwnd = 0xC0FFEE  # 假的窗口句柄，_notify_icon 已被替掉，不会真的用
+    window._notify_icon = lambda message, flags=None: (sent.append(message), True)[1]  # noqa: SLF001
+    window._make_icon = lambda _color: 0  # noqa: SLF001
+    return window, sent
+
+
+def test_taskbar_created_message_is_registered():
+    """必须拿到 `TaskbarCreated` 的消息号，否则资源管理器重启后收不到通知。
+
+    这个号是 `RegisterWindowMessageW` 在运行期分配的，没有固定值 —— 拿到 0
+    说明注册失败，那条自愈路径就整个失效了。
+    """
+    window, _sent = _bare_window()
+    assert window._taskbar_created, "没注册上 TaskbarCreated"  # noqa: SLF001
+
+
+def test_taskbar_created_readds_the_icon():
+    """收到 `TaskbarCreated` 要把图标重新加回托盘。
+
+    `Shell_NotifyIcon` 加的图标挂在**当前那份**任务栏上，explorer.exe 一重启就全没了，
+    而且系统不会替我们补。不处理的话托盘图标永久消失 —— 程序还活着但看不见，
+    用户只能重启 netclip。
+    """
+    from netclip.win import winapi as w
+
+    window, sent = _bare_window()
+    window._added = False  # noqa: SLF001
+
+    window._wnd_callback(0xC0FFEE, window._taskbar_created, 0, 0)  # noqa: SLF001
+
+    assert w.NIM_ADD in sent, "收到 TaskbarCreated 后应该重新 NIM_ADD"
+    assert window._added is True  # noqa: SLF001
+    assert window.available is True
+
+
+def test_refresh_retries_adding_an_icon_that_never_landed():
+    """第一次 NIM_ADD 没成功时，后续刷新要接着补挂。
+
+    `_refresh()` 平时会在"状态没变"时提前返回。图标还没挂上去的时候**绝不能**
+    提前返回 —— 否则状态一直不变，就永远走不到补挂那一步，托盘里一直空着。
+    """
+    from netclip.win import winapi as w
+
+    window, sent = _bare_window()
+    window._added = False  # noqa: SLF001
+    window.available = False
+
+    #: 模拟"任务栏还没准备好"：第一次 NIM_ADD 失败，之后成功
+    results = [False, True]
+
+    def flaky(message, flags=None):
+        sent.append(message)
+        return results.pop(0) if (message == w.NIM_ADD and results) else True
+
+    window._notify_icon = flaky  # noqa: SLF001
+
+    window._refresh()  # noqa: SLF001 - 第一次：NIM_ADD 失败
+    assert window._added is False  # noqa: SLF001
+    window._refresh()  # noqa: SLF001 - 第二次：状态没变，但必须再试
+    assert window._added is True, "状态没变就不补挂了？"  # noqa: SLF001
+    assert window.available is True
+
+
+def test_refresh_still_dedupes_once_the_icon_is_in_the_tray():
+    """图标已经在托盘里之后，状态没变就不该反复发 Shell_NotifyIcon。"""
+    from netclip.win import winapi as w
+
+    window, sent = _bare_window()
+    window._added = True  # noqa: SLF001
+    window._refresh()  # noqa: SLF001
+    first = len(sent)
+    window._refresh()  # noqa: SLF001
+    window._refresh()  # noqa: SLF001
+    assert len(sent) == first, "状态没变却又发了 Shell_NotifyIcon"
+    assert w.NIM_ADD not in sent, "已经挂好了不该再 NIM_ADD"
+

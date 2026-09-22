@@ -568,3 +568,175 @@ def test_end_to_end_oversized_becomes_announce():
         assert "超过上限" in decision.reason
 
     _snapshot_then_restore(body)
+
+
+# --------------------------------------------------------------------- 瞬时故障重试
+#
+# 这两组测试**不碰真实剪贴板** —— 它们要复现的是竞争中才会出现的瞬时状态，
+# 真剪贴板既复现不出来（约 2.5% 概率）也不该被测试反复清空。
+# 场景是实测出来的：120 次「写-读」往返里有 3 次读到空句柄，换会话重读全部恢复。
+
+
+def _fake_capture_once(results, seen):
+    """做一个按顺序返回预设结果的 `_capture_once` 替身。"""
+
+    def fake(max_per_format, filter_fn, dedupe_groups):
+        seen.append(1)
+        return results[min(len(seen) - 1, len(results) - 1)]
+
+    return fake
+
+
+def _empty_handle_snapshot():
+    snap = cb.ClipboardSnapshot(captured_at=0.0)
+    snap.skipped.append(("CF_UNICODETEXT", cb._EMPTY_HANDLE))
+    return snap, True
+
+
+def _good_snapshot():
+    snap = cb.ClipboardSnapshot(captured_at=0.0)
+    snap.items.append(
+        cb.FormatBlob(name="CF_UNICODETEXT", category=cb.CAT_TEXT, data="hi".encode("utf-16-le"))
+    )
+    return snap, True
+
+
+def test_capture_retries_when_formats_are_listed_but_unreadable(monkeypatch):
+    """列了格式却全是空句柄时，必须换会话重读。
+
+    否则这一次复制就被当成"剪贴板没内容"丢掉 —— 序号已经推进，监听器不会再看
+    第二眼，那次复制永远同步不过去。这正是要替掉 Mouse Without Borders 的毛病。
+    """
+    seen = []
+    monkeypatch.setattr(cb, "CAPTURE_RETRY_MS", (0, 0, 0))
+    monkeypatch.setattr(
+        cb, "_capture_once", _fake_capture_once([_empty_handle_snapshot(), _good_snapshot()], seen)
+    )
+
+    snapshot = cb.capture(max_per_format=1024)
+    assert len(seen) == 2, "应该重读了一次"
+    assert snapshot.by_name("CF_UNICODETEXT") is not None
+
+
+def test_capture_gives_up_after_the_retry_budget(monkeypatch):
+    """一直读不出来就别无限重试 —— 带着空结果返回，让调用方照常处理。"""
+    seen = []
+    monkeypatch.setattr(cb, "CAPTURE_RETRY_MS", (0, 0, 0))
+    monkeypatch.setattr(cb, "_capture_once", _fake_capture_once([_empty_handle_snapshot()], seen))
+
+    snapshot = cb.capture(max_per_format=1024)
+    assert len(seen) == 3, "重试次数应该就是 CAPTURE_RETRY_MS 的长度"
+    assert not snapshot.items
+
+
+def test_capture_does_not_retry_a_definitive_result(monkeypatch):
+    """「被配置过滤」是确定的结果，重试只是白白拖慢每一次采集。"""
+    seen = []
+
+    def fake(max_per_format, filter_fn, dedupe_groups):
+        seen.append(1)
+        snap = cb.ClipboardSnapshot(captured_at=0.0)
+        snap.skipped.append(("CF_DIB", "被配置过滤"))
+        return snap, True
+
+    monkeypatch.setattr(cb, "CAPTURE_RETRY_MS", (0, 0, 0))
+    monkeypatch.setattr(cb, "_capture_once", fake)
+
+    cb.capture(max_per_format=1024)
+    assert len(seen) == 1
+
+
+def test_capture_retries_a_clipboard_that_looks_completely_empty(monkeypatch):
+    """"一个格式都没有"也可能只是瞬时状态 —— 实测刚写完时常被读成这样。
+
+    分不清"真空"和"假空"，而猜错的代价是**永久丢掉一次复制**（序号已经推进），
+    所以这边一律重读。`capture()` 只在剪贴板真的变化时才被调用，不是定时轮询。
+    """
+    seen = []
+    monkeypatch.setattr(cb, "CAPTURE_RETRY_MS", (0, 0, 0))
+    monkeypatch.setattr(
+        cb,
+        "_capture_once",
+        _fake_capture_once(
+            [(cb.ClipboardSnapshot(captured_at=0.0), False), _good_snapshot()], seen
+        ),
+    )
+
+    snapshot = cb.capture(max_per_format=1024)
+    assert len(seen) == 2, "应该重读了一次"
+    assert snapshot.by_name("CF_UNICODETEXT") is not None
+
+
+class _FakeSession:
+    """替掉真的 `ClipboardSession`：不碰系统剪贴板。"""
+
+    def __init__(self, retry_ms=cb.DEFAULT_OPEN_RETRY_MS) -> None:
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return None
+
+
+def _patch_write(monkeypatch, set_one):
+    monkeypatch.setattr(cb, "ClipboardSession", _FakeSession)
+    monkeypatch.setattr(cb, "_set_one", set_one)
+    monkeypatch.setattr(cb, "_WRITE_RETRY_MS", (0, 0, 0))
+    monkeypatch.setattr(cb.w.user32, "EmptyClipboard", lambda: True)
+    monkeypatch.setattr(cb.w.user32, "GetClipboardSequenceNumber", lambda: 7)
+
+
+def _one_blob():
+    return cb.FormatBlob(
+        name="CF_UNICODETEXT", category=cb.CAT_TEXT, data="hi".encode("utf-16-le")
+    )
+
+
+def test_write_formats_retries_when_nothing_was_written(monkeypatch):
+    """`EmptyClipboard` 成功了、但一个格式都没写进去时，必须整段重来。
+
+    这时候剪贴板**已经被我们清空了**，就此收手等于把用户原来的内容删掉还什么都
+    没换上 —— 比不同步还糟。
+    """
+    calls = []
+
+    def flaky(item):
+        calls.append(item.name)
+        if len(calls) < 3:
+            raise cb.w.WinApiError(5, "写入时被别的进程抢走了")
+
+    _patch_write(monkeypatch, flaky)
+    result = cb.write_formats([_one_blob()])
+
+    assert len(calls) == 3, "前两次颗粒无收，应该重来"
+    assert result.written == ["CF_UNICODETEXT"]
+
+
+def test_write_formats_does_not_retry_bad_data(monkeypatch):
+    """数据本身有问题（`ValueError`）时重试没有意义，别浪费六轮退避。"""
+    calls = []
+
+    def broken(item):
+        calls.append(item.name)
+        raise ValueError("数据为空")
+
+    _patch_write(monkeypatch, broken)
+    result = cb.write_formats([_one_blob()])
+
+    assert len(calls) == 1
+    assert result.written == []
+    assert result.failed and "数据为空" in result.failed[0][1]
+
+
+def test_write_formats_raises_when_the_clipboard_stays_broken(monkeypatch):
+    """一直被抢就抛出去 —— 调用方需要知道"这次没写成功"，不能静默。"""
+
+    def always_broken(item):
+        raise cb.w.WinApiError(5, "一直抢不到")
+
+    _patch_write(monkeypatch, always_broken)
+
+    with pytest.raises(w.WinApiError):
+        cb.write_formats([_one_blob()])

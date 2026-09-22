@@ -33,6 +33,29 @@ log = logging.getLogger("netclip.win.clipboard")
 #: 默认的 OpenClipboard 重试退避（毫秒），总窗口约 0.62s
 DEFAULT_OPEN_RETRY_MS: Tuple[int, ...] = (20, 40, 80, 160, 320)
 
+#: 采集重试的退避（毫秒）。
+#:
+#: 实测（120 次写-读往返，同一台机器）：约 **2.5%** 的次数会出现
+#: `OpenClipboard` 成功、`EnumClipboardFormats` 也列出了格式，但紧接着每个
+#: `GetClipboardData` 都返回空句柄 —— 重开一次会话就正常了（3 次全部恢复，
+#: 其中一次甚至不需要等待）。
+#:
+#: **不能把它当成"剪贴板没东西"直接放弃**：剪贴板序号此时已经推进，监听器不会
+#: 再看第二眼，那一次复制就永远同步不过去了。这正是要替掉 Mouse Without Borders
+#: 的那类毛病，所以这里宁可多开几次会话。
+CAPTURE_RETRY_MS: Tuple[int, ...] = (0, 20, 50)
+
+#: "格式在表里，但拿不到数据" —— 采集时用它判断这次是不是**瞬时**故障。
+_EMPTY_HANDLE = "GetClipboardData 返回空"
+
+#: 这些读不出来的原因意味着"就是不该读/读不了"，重试多少次都一样。
+#: 不在这个列表里的原因（最常见的就是 `_EMPTY_HANDLE`）才值得换个会话重读。
+_DEFINITIVE_SKIP_REASONS: Tuple[str, ...] = (
+    "被配置过滤",
+    "超过单格式上限",
+    "进程内句柄格式",
+)
+
 #: EmptyClipboard 的重试退避（毫秒）。比 OpenClipboard 短得多 ——
 #: 一旦 Open 成功我们就已经持有剪贴板，不该长时间占着。
 _EMPTY_RETRY_MS: Tuple[int, ...] = (0, 1, 2, 5, 10)
@@ -407,7 +430,7 @@ def read_format(fmt: int, name: str, max_bytes: int) -> FormatBlob:
     try:
         handle = w.user32.GetClipboardData(fmt)
         if not handle:
-            return FormatBlob(name=name, fmt=fmt, category=category, error="GetClipboardData 返回空")
+            return FormatBlob(name=name, fmt=fmt, category=category, error=_EMPTY_HANDLE)
 
         if fmt == w.CF_UNICODETEXT:
             data = _read_text(handle)
@@ -465,7 +488,57 @@ def capture(
     Windows 上经常出现 `CF_DIBV5` 在格式表里但句柄为空（写入方没真的提供），
     这时如果已经按优先级把 `CF_DIB` 跳过了，结果就是**整张图都没同步**。
     先尝试、再决定，才不会有这个坑。
+
+    **整次采集会重试**（见 `CAPTURE_RETRY_MS`）：剪贴板看起来是空的时候，换个会话
+    再读一次。实测（300 次「写-读」往返）约 1% 的次数里，刚写完的剪贴板会被读成
+    "一个格式都没有"，紧接着单读一次却有内容 —— 只有"确实读不了"（被过滤、超限、
+    进程内句柄）才算确定结果。
+
+    为什么值得为这个小概率多花最多 70ms：空结果是要被丢掉的（序号已经推进，
+    监听器不会再看第二眼），那一次复制就永远同步不过去了。而 `capture()`
+    只在**剪贴板真的变了**的时候才被调用，不是定时轮询，代价可控。
     """
+    snapshot = ClipboardSnapshot(captured_at=time.time())
+    for attempt, delay in enumerate(CAPTURE_RETRY_MS):
+        if delay:
+            time.sleep(delay / 1000.0)
+        snapshot, saw_formats = _capture_once(max_per_format, filter_fn, dedupe_groups)
+
+        if snapshot.items:
+            break
+        if not _worth_retrying(snapshot):
+            break  # 是"被过滤 / 超限 / 进程内句柄"这类**确定**的结果，重试没用
+        if attempt == len(CAPTURE_RETRY_MS) - 1:
+            log.warning(
+                "剪贴板读了 %d 次仍是空的（列出格式 %s），按空处理",
+                len(CAPTURE_RETRY_MS),
+                "有" if saw_formats else "无",
+            )
+            break
+
+    snapshot.text_preview = _preview(snapshot)
+    return snapshot
+
+
+def _worth_retrying(snapshot: ClipboardSnapshot) -> bool:
+    """这次"读不出东西"值得换个会话再试吗。
+
+    只有"每一种格式都因为确定的原因读不了"才不值得 —— 那重试多少次都一样，
+    只会白白拖慢每一次采集。
+    """
+    if not snapshot.skipped:
+        return True  # 连格式都没列出来：可能正是瞬时状态
+    return not all(
+        reason.startswith(_DEFINITIVE_SKIP_REASONS) for _, reason in snapshot.skipped
+    )
+
+
+def _capture_once(
+    max_per_format: int,
+    filter_fn: Optional[Callable[[int, str, str], bool]],
+    dedupe_groups: bool,
+) -> "Tuple[ClipboardSnapshot, bool]":
+    """读一次剪贴板。返回 `(快照, 剪贴板上是否列出了任何格式)`。"""
     snapshot = ClipboardSnapshot(captured_at=time.time())
     try:
         with ClipboardSession() as session:
@@ -505,10 +578,9 @@ def capture(
                 snapshot.items.append(blob)
     except ClipboardBusy as exc:
         snapshot.skipped.append(("<剪贴板>", str(exc)))
-        return snapshot
+        return snapshot, False
 
-    snapshot.text_preview = _preview(snapshot)
-    return snapshot
+    return snapshot, bool(available)
 
 
 def _preview(snapshot: ClipboardSnapshot, limit: int = 80) -> str:
@@ -559,6 +631,10 @@ def write_formats(
     返回 `ERROR_CLIPBOARD_NOT_OPEN(1418)` 的情况（Windows 的剪贴板状态被别的
     进程在中间动过）。这种情况下继续拿着那个"打开"的句柄没有意义 ——
     必须把 Open+Empty 作为一个整体重试，才能拿到一次干净的一致状态。
+
+    同理，`EmptyClipboard` 成功、但每一种格式的 `SetClipboardData` 都被抢掉时，
+    也要整段重来：那时候剪贴板**已经被我们清空了**，就此收手等于把用户原来的
+    内容删掉还什么都没换上。只有"数据本身有问题"（`ValueError`）才算确定性失败。
     """
     written: List[str] = []
     failed: List[Tuple[str, str]] = []
@@ -590,20 +666,34 @@ def write_formats(
                     # 拿到了锁却清不掉：整段重来，拿一次干净的一致状态
                     continue
 
+                deterministic = False
                 for item in items:
                     try:
                         _set_one(item)
                         written.append(item.name)
-                    except (w.WinApiError, OSError, ValueError) as exc:
-                        # 单个格式失败不影响其它格式：丢那一个就好
+                    except ValueError as exc:
+                        # 数据本身有问题（空数据之类）：重试多少次都一样
+                        failed.append((item.name, str(exc)))
+                        deterministic = True
+                    except (w.WinApiError, OSError) as exc:
+                        # 单个格式失败不影响其它格式：丢那一个就好。
+                        # 但如果**一个都没写进去**，下面会整段重来。
                         failed.append((item.name, str(exc)))
                 sequence = int(w.user32.GetClipboardSequenceNumber())
-                break
+
+                if written or deterministic or not items:
+                    break
+                # 清空成功却颗粒无收 —— 剪贴板现在是空的，必须再试，
+                # 不能就这么把用户原来的内容丢掉
+                continue
         except ClipboardBusy:
             last_err = 0
             continue  # 抢不到锁，下一轮再来
     else:
-        raise w.WinApiError(last_err, "OpenClipboard/EmptyClipboard 连续失败 %d 次" % len(_WRITE_RETRY_MS))
+        raise w.WinApiError(
+            last_err,
+            "写入剪贴板连续失败 %d 次（剪贴板被抢占或 OpenClipboard 拿不到锁）" % len(_WRITE_RETRY_MS),
+        )
 
     if not written:
         log.warning("剪贴板写入全部失败: %s", failed)
@@ -1187,145 +1277,6 @@ def write_file_clipboard_via_powershell(paths: Sequence[str], timeout: float = 2
         log.warning("PowerShell 已退出但剪贴板序号没变化（%d），视为失败", before)
         return None
     return after
-
-
-def build_shell_idlist(paths: Sequence[str]) -> bytes:
-    """构造 `CFSTR_SHELLIDLIST`（"Shell IDList Array"）的字节流。
-
-    **为什么不能只写 `CF_HDROP`**（真机上踩到）：复制文件时资源管理器的剪贴板里
-    **同时**有 `CF_HDROP` 和这个 IDList。粘贴菜单项只要看到"有文件格式"就会变可点，
-    但真正执行粘贴走的是 Shell 的 IDList 路径 —— 找不到 IDList 时它**既不报错
-    也不粘贴**，用户看到的就是"按钮能点、转一下沙漏、什么都没发生"。
-
-    数据布局是 `CIDA`::
-
-        struct CIDA {
-            UINT cidl;          // PIDL 总数（含父目录）
-            UINT aoffset[cidl]; // 相对 CIDA 起点的偏移
-            // 紧随其后是各个 PIDL 的字节
-        };
-
-    `aoffset[0]` 指向**父文件夹**的完整 PIDL，其余指向各个项目的 PIDL，
-    而且项目的 PIDL 必须是**相对父文件夹**的（即去掉父 PIDL 前缀）。
-    父 PIDL 为空表示桌面。
-
-    所有路径必须同属一个目录（我们的暂存目录布局天然满足）；否则返回空字节，
-    调用方回退到只用 `CF_HDROP`。
-    """
-    import struct
-
-    if not paths:
-        return b""
-
-    shell32 = ctypes.windll.shell32
-    shell32.ILCreateFromPathW.restype = ctypes.c_void_p
-    shell32.ILCreateFromPathW.argtypes = [wintypes.LPCWSTR]
-    shell32.ILGetSize.restype = wintypes.UINT
-    shell32.ILGetSize.argtypes = [ctypes.c_void_p]
-    shell32.ILFree.restype = None
-    shell32.ILFree.argtypes = [ctypes.c_void_p]
-
-    def pidl_bytes(path: str):
-        pidl = shell32.ILCreateFromPathW(path)
-        if not pidl:
-            return None
-        try:
-            size = int(shell32.ILGetSize(ctypes.c_void_p(pidl)))
-            return ctypes.string_at(ctypes.c_void_p(pidl), size) if size else None
-        finally:
-            shell32.ILFree(ctypes.c_void_p(pidl))
-
-    #: **父 PIDL 必须从文件自己的 PIDL 里切出来，而且不能跨调用按字节比对。**
-    #:
-    #: 实测两个坑：
-    #:   1. `ILCreateFromPathW(目录)` 得到的目录 PIDL，和该目录下文件的 PIDL
-    #:      前缀对不上（共同前缀只有 467 字节，而目录 PIDL 长 579 字节）；
-    #:   2. **同一个路径调两次，返回的字节都不一样**（偏移 467/468/549-551 处有
-    #:      5 个字节在变）—— 那是 PIDL 里的易变字段，Explorer 按结构解析、不受影响，
-    #:      但 memcmp 式的 `startswith` 比对必然失败。
-    #:
-    #: 所以：每个路径各自走一遍 SHITEMID 拿到"最后一段"和"父部分长度"，
-    #: 只要求长度一致（同目录必然一致），父 PIDL 取第一个的。前缀字节不可比也无所谓 ——
-    #: 子项存的是**去掉父前缀之后的那一段**，Explorer 会自己按父 PIDL 拼回去。
-    parents: List[bytes] = []
-    children: List[bytes] = []
-    for path in paths:
-        full = pidl_bytes(os.path.abspath(path))
-        if not full:
-            return b""
-        parent, child = _split_pidl_last(full)
-        if not parent or not child:
-            return b""
-        parents.append(parent)
-        children.append(child)
-
-    if len({len(p) for p in parents}) != 1:
-        return b""  # 不在同一个目录里
-    parent = parents[0]
-
-    count = len(children)
-    header = 4 + 4 * (count + 1)
-    offsets = []
-    body = bytearray()
-    cursor = header
-    offsets.append(cursor)
-    body += parent
-    cursor += len(parent)
-    for child in children:
-        offsets.append(cursor)
-        body += child
-        cursor += len(child)
-
-    return struct.pack("<I", count + 1) + b"".join(struct.pack("<I", o) for o in offsets) + bytes(body)
-
-
-def _split_pidl_last(pidl: bytes) -> "Tuple[bytes, bytes]":
-    """把一个**绝对 PIDL** 拆成 (父目录的绝对 PIDL, 最后一段子 PIDL)。
-
-    PIDL 是"一串 SHITEMID + 2 字节 NULL 终止符"，每个 SHITEMID 头两个字节是它
-    自己的长度（含头）。所以走一遍就能找到最后一段的起点。
-
-    返回的父 PIDL 以 NULL 终止符收尾（符合 CIDA 里 `aoffset[0]` 的要求）；
-    子 PIDL 是"相对父目录"的那一段，同样自带终止符。
-    """
-    offset = 0
-    last_start = 0
-    while offset + 2 <= len(pidl):
-        size = int.from_bytes(pidl[offset : offset + 2], "little")
-        if size == 0:
-            break
-        last_start = offset
-        offset += size
-    if last_start == 0:
-        return b"", b""
-    return pidl[:last_start] + b"\x00\x00", pidl[last_start:]
-
-
-def build_file_clipboard_items(paths: Sequence[str]) -> "List[FormatBlob]":
-    """把一组**本机**文件路径包成完整的"可粘贴文件"格式集合。
-
-    三个格式缺一不可：
-
-      * `CF_HDROP` —— 路径列表，也是"这是一次文件复制"的信号；
-      * `Shell IDList Array` —— 资源管理器执行粘贴时真正读的那个；
-      * `Preferred DropEffect = COPY` —— 显式声明是复制，否则 Shell 可能拒绝执行。
-    """
-    items = [FormatBlob(name=HDROP_FORMAT, category=CAT_FILES, data=build_hdrop(paths))]
-    try:
-        idlist = build_shell_idlist(paths)
-    except Exception:  # pragma: no cover - PIDL 构造失败不该让整次粘贴失败
-        log.exception("构造 Shell IDList Array 失败，回退为只写 CF_HDROP")
-        idlist = b""
-    if idlist:
-        items.append(FormatBlob(name=SHELL_IDLIST_FORMAT, category=CAT_FILES, data=idlist))
-    items.append(
-        FormatBlob(
-            name=PREFERRED_DROPEFFECT_FORMAT,
-            category=CAT_FILES,
-            data=struct.pack("<I", DROPEFFECT_COPY),
-        )
-    )
-    return items
 
 
 def parse_hdrop_paths(data: bytes) -> List[str]:

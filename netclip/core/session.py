@@ -48,6 +48,7 @@ from ..win import inject
 from ..win import winapi as w
 from ..win.hooks import HookThread, InputEvent
 from .router import InputRouter, Mode, RouterCallbacks
+from .watchdog import Watchdog
 
 log = logging.getLogger("netclip.core.session")
 
@@ -57,9 +58,7 @@ def _delta_text(before, after) -> str:
     if before is None or after is None:
         return "?"
     return "(%+d,%+d)" % (after[0] - before[0], after[1] - before[1])
-from .watchdog import Watchdog
 
-log = logging.getLogger("netclip.core.session")
 
 #: 网络收尾的整体超时。超过就放弃优雅关闭（daemon 线程会随进程一起走）。
 NET_SHUTDOWN_TIMEOUT = 5.0

@@ -125,6 +125,48 @@ def test_launcher_menu_matches_selftest_subcommands():
     assert real - menu == set(), "selftest 的这些子命令没挂到启动器菜单上: %s" % sorted(real - menu)
 
 
+def _documented_subcommands(path) -> "dict[str, int]":
+    """把文档里提到的 `netclip.selftest <子命令>` 抠出来，返回 {名字: 行号}。"""
+    text = path.read_text(encoding="utf-8")
+    found = {}
+    for match in re.finditer(r"netclip\.selftest\s+([a-z][a-z0-9-]*)", text):
+        found.setdefault(match.group(1), text[: match.start()].count("\n") + 1)
+    return found
+
+
+def test_docs_only_advertise_real_subcommands():
+    """README / config.example.toml 里教人跑的 `selftest xxx` 必须真的存在。
+
+    真踩过：`netclip/debug/` 被删掉之后，README 和配置示例里还在教
+    `selftest trace-compare`，照做就是一个 argparse 错误 —— 而文档是用户唯一
+    会去看的地方，它撒谎比代码有 bug 更浪费时间。
+    """
+    real = set(_subcommands())
+    problems = []
+    for name in ("README.md", "config.example.toml"):
+        for sub, line in sorted(_documented_subcommands(ROOT / name).items(), key=lambda kv: kv[1]):
+            if sub not in real:
+                problems.append("%s:%d 提到了不存在的子命令 %r" % (name, line, sub))
+    assert not problems, "文档里的自检命令对不上: \n  " + "\n  ".join(problems)
+
+
+def test_docs_do_not_mention_the_removed_debug_modules():
+    """文档里不该再出现已经删掉的 `netclip.debug.*` 功能。
+
+    鼠标追踪 CSV、每秒输入诊断、整条链路日志这三块依赖 `netclip/debug/`，
+    那个包已经删了。留着的文档会让人以为打开某个开关就能用。
+    """
+    banned = ("netclip.debug.", "debug.chain_lines", "debug.mouse", "trace-compare", "mouse-trace")
+    problems = []
+    for name in ("README.md", "config.example.toml"):
+        text = (ROOT / name).read_text(encoding="utf-8")
+        for needle in banned:
+            if needle in text:
+                line = text[: text.index(needle)].count("\n") + 1
+                problems.append("%s:%d 还在讲 %r" % (name, line, needle))
+    assert not problems, "文档里还有已删功能的描述: \n  " + "\n  ".join(problems)
+
+
 # ------------------------------------------------------------------ 启动器可执行性
 
 

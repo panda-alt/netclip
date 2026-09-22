@@ -311,6 +311,17 @@ class LoggingConfig:
 
 @dataclass
 class DebugConfig:
+    """`[debug]` 段的字段。**目前没有任何代码读它。**
+
+    原先这些开关驱动 `netclip/debug/` 里的鼠标追踪器、输入诊断和链路日志；
+    那三个模块在精简时被删掉了，字段就只剩"配置还认、但没有任何效果"。
+    保留的理由只有一个：`from_dict()` 对**未知的配置段**是直接报错的，把
+    `[debug]` 从 `known` 里拿掉会让已经写过这段的旧配置当场启动失败。
+
+    真要排查输入 / 鼠标问题，用那些自检（`selftest loop` / `warpguard` /
+    `inject` / `keys`），它们不依赖这两个模块。
+    """
+
     #: 鼠标追踪总开关。开启后按 `mouse_file` 落盘 CSV，两台机器的文件可直接对比。
     mouse: bool = False
     #: 每多少条鼠标事件采样一条（高频事件全采会把文件撑爆）

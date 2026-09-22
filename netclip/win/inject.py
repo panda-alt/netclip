@@ -193,39 +193,6 @@ def _to_scancode_for(event_vk: int, event_scan: int) -> int:
     return _to_scancode(event_vk)
 
 
-#: `MapVirtualKeyW` **不认**的虚拟键 -> 真实扫描码。
-#:
-#: Windows 键最典型：`MapVirtualKeyW(VK_LWIN, MAPVK_VK_TO_VSC)` 返回 0x5B，
-#: 但 Win 键的真实扫描码是 **0x5B/0x5C 加扩展标志**，而 0x5B 在不带扩展标志时
-#: 是别的键。用错的结果就是"按 Win 在对端没反应"甚至触发别的键。
-#: 这里的值来自 PC/AT 键盘规范。
-_SCANCODE_OVERRIDES = {
-    w.VK_LWIN: 0x5B,
-    w.VK_RWIN: 0x5C,
-    w.VK_RMENU: 0x38,
-    w.VK_RCONTROL: 0x1D,
-    w.VK_DIVIDE: 0x35,
-    w.VK_SNAPSHOT: 0x37,
-    w.VK_NUMLOCK: 0x45,
-}
-
-
-def _to_scancode_for(event_vk: int, event_scan: int) -> int:
-    """优先使用钩子**上报的原始扫描码**。
-
-    这是"自己解析同一份事件流"最可靠的做法：钩子的 `KBDLLHOOKSTRUCT.scanCode`
-    是键盘直接给的值，与键盘布局无关；而 `MapVirtualKey(VK, MAPVK_VK_TO_VSC)`
-    会受当前键盘布局影响，在某些布局/输入法下会给出不同的结果 ——
-    表现就是"我按 A，对端出来 B"。
-    """
-    override = _SCANCODE_OVERRIDES.get(int(event_vk))
-    if override is not None:
-        return override
-    if event_scan:
-        return int(event_scan) & 0xFF
-    return _to_scancode(event_vk)
-
-
 _EXTENDED_VKS = frozenset(
     {
         w.VK_RMENU,
