@@ -22,7 +22,7 @@
 
 1. 把 `dist\netclip\` **整个文件夹**复制到两台电脑的任意位置（例如 `D:\netclip`）。
 
-2. 在 `config.toml` 中修改三个配置：
+2. 下载Git项目目录的`config.example.toml`并重命名为 `config.toml` ，放到本地exe同目录，修改其中三个配置：
 
    | 配置项 | 填写内容 |
    |---|---|
