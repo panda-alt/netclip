@@ -77,6 +77,11 @@ _FILE_WRITE_SUPPRESS_SEC = SUPPRESS_WINDOW_SEC + 10.0
 #: 所以逻辑放在 `clipboard.capture()` 里。
 
 
+#: 判定"这是公式类内容"的格式名（小写比较）。MathType / 公式编辑器的 OLE 数据
+#: 在剪贴板上的注册名随版本略有差异，这里覆盖已知的三种。
+_EQUATION_FORMAT_NAMES = frozenset({"native", "equation native", "mathtype ef"})
+
+
 def writable_formats(items: List[Any]) -> List[Any]:
     """从对端发来的格式里挑出**本机可以安全写入**的那些。
 
@@ -860,6 +865,56 @@ class ClipboardSync:
         writable = [
             i for i in writable_formats(items) if i.name != cb.PREFERRED_DROPEFFECT_FORMAT
         ]
+
+        #: **公式保真：检测到 OLE 公式格式时，剔除 HTML Format。**
+        #:
+        #: 实验（2026-10 真机，MathType）：同一份公式同步过去，交付的剪贴板带
+        #: HTML Format 时对端粘贴**必失败** —— 粘贴端（Word/MathType）按保真度
+        #: 优先挑 HTML，公式被当成图片/网页片段；用测试脚本剔除 HTML 后再写回
+        #: （其余格式原样），对端立刻能粘出**可编辑公式**。所以公式类内容只适合
+        #: 以 OLE+RTF 形状交付，按"是否检测到公式格式"精确剔除，不影响普通内容。
+        if any(i.name.strip().lower() in _EQUATION_FORMAT_NAMES for i in writable):
+            filtered = [i for i in writable if i.name != "HTML Format"]
+            if len(filtered) != len(writable):
+                log.info(
+                    "检测到 OLE 公式格式（Native/MathType），剔除 HTML Format，"
+                    "保证粘贴端选中可编辑公式"
+                )
+                writable = filtered
+
+        #: **孤儿 OLE 描述符：没有 OLE 载体的 Object Descriptor 只会让粘贴端走错路。**
+        #:
+        #: 实验（2026-10 真机，PowerPoint 形状 + 矩阵测试）：PowerPoint 复制形状时
+        #: 剪贴板上**没有 Embed Source**（真实形状数据走活进程之间的 OLE 远程，
+        #: 剪贴板上的 `PowerPoint 12.0 Internal Shapes` 只是 6 字节标记），但会留下
+        #: Object Descriptor。粘贴端看到它就尝试按 OLE 对象粘贴 → 解析失败 →
+        #: **什么都粘不出来**（矩阵测试：13 个变体里只有"剔除 Object Descriptor"
+        #: 的那个粘出了内容——图片）。剔除后粘贴端退回图片表示，至少形状外观能
+        #: 过去。有 Embed Source（真正的 OLE 载体，如 Word/公式）时 OD 是合法的，
+        #: 保留。
+        if not any(
+            i.name.strip().lower() in ("embed source", "embedded object", "cf_embeddedobject")
+            for i in writable
+        ):
+            filtered = [i for i in writable if i.name != "Object Descriptor"]
+            if len(filtered) != len(writable):
+                log.info(
+                    "无 Embed Source 的 Object Descriptor（粘贴端无法按对象解析），"
+                    "剔除后回退图片表示"
+                )
+                writable = filtered
+
+        #: **WPS Art 族内部格式不交付**（`Art::Text ClipFormat` / `Art::GVML ClipFormat`）。
+        #:
+        #: 实验（2026-10 真机，WPS 演示形状内文字 + 剔除矩阵）：交付的剪贴板里只要
+        #: 带着Art::Text，对端 WPS 就认定"这是自己人的内容"、走内部路径读取 ——
+        #: 矩阵 17 个变体里**只有剔除它的那个能粘出文字**，其余全部是空文本框；
+        #: 剔除后 RTF/HTML/纯文本的回退路径立刻恢复。这些 Art::* 打包的是源文档
+        #: 上下文（OOXML 包），给活进程之间的远程读取用，跨机交付只剩危害。
+        filtered = [i for i in writable if not i.name.startswith("Art::")]
+        if len(filtered) != len(writable):
+            log.info("剔除 WPS Art 族内部格式（Art::Text/Art::GVML），避免对端走内部读取路径")
+            writable = filtered
 
         if has_files and local_files and not writable:
             #: **纯文件帧：本机什么都不写。**

@@ -639,6 +639,93 @@ def test_stale_frame_within_one_connection_is_still_rejected(monkeypatch):
         sync.stop(timeout=1.0)
 
 
+def test_equation_clipboard_drops_html_format(monkeypatch):
+    """**回归测试**：公式内容交付时不带 HTML Format，否则对端粘不出可编辑公式。
+
+    真机实验（2026-10，MathType）：同步后交付的剪贴板带 HTML Format 时对端粘贴
+    **必失败**——粘贴端按保真度优先挑 HTML，公式变图片/网页片段；用测试脚本剔除
+    HTML 后重写（其余格式原样），对端立刻粘出可编辑公式。所以接收端在检测到
+    OLE 公式格式（Native/MathType）时剔除 HTML Format；普通内容不受影响。
+    """
+    fake = _FakeClipboard()
+    fake.install(monkeypatch)
+    sync = _make_sync()
+
+    #: MathType 公式复制到 Word 后的形状：RTF + OLE 公式族 + HTML Format
+    sync._apply_remote(
+        0,
+        [
+            _Blob("Rich Text Format"),
+            _Blob("Embed Source"),
+            _Blob("Native"),
+            _Blob("HTML Format"),
+        ],
+    )
+    written = fake.written[-1]
+    assert "HTML Format" not in written, "公式内容交付时不能带 HTML Format（粘贴端会优先挑它）"
+    assert "Embed Source" in written and "Native" in written, "OLE 公式格式必须保留"
+
+    #: 普通内容（无公式格式）不受影响：HTML 照常交付
+    sync._apply_remote(0, [_Blob("CF_UNICODETEXT"), _Blob("HTML Format")])
+    written = fake.written[-1]
+    assert "HTML Format" in written, "普通内容的 HTML Format 不该被剔除"
+
+    #: "Equation Native"（旧版公式编辑器的注册名）同样触发剔除
+    sync._apply_remote(0, [_Blob("Equation Native"), _Blob("HTML Format")])
+    assert "HTML Format" not in fake.written[-1]
+
+
+def test_orphan_object_descriptor_is_dropped(monkeypatch):
+    """**回归测试**：没有 Embed Source 的 Object Descriptor 必须剔除。
+
+    真机实验（2026-10，PowerPoint 形状 + 剔除矩阵）：PowerPoint 复制形状时
+    剪贴板上没有 Embed Source（真实形状数据走活进程间 OLE 远程，剪贴板上的
+    Internal Shapes 只是 6 字节标记），但留着 Object Descriptor —— 粘贴端据此
+    尝试按 OLE 对象粘贴，解析失败，**什么都粘不出来**；剔除后退回图片表示，
+    至少形状外观能过去。有 Embed Source（真正的 OLE 载体）时 OD 合法，保留。
+    """
+    fake = _FakeClipboard()
+    fake.install(monkeypatch)
+    sync = _make_sync()
+
+    #: PowerPoint 形状复制的形状：位图 + 孤儿描述符，无 Embed Source
+    sync._apply_remote(0, [_Blob("CF_DIBV5"), _Blob("Object Descriptor")])
+    written = fake.written[-1]
+    assert "Object Descriptor" not in written, "孤儿 OD 会让粘贴端按对象解析然后全军覆没"
+    assert "CF_DIBV5" in written, "图片表示要保留（剔除 OD 后的回退路径）"
+
+    #: 有真正的 OLE 载体（Embed Source）时，Object Descriptor 是合法的，保留
+    sync._apply_remote(0, [_Blob("Embed Source"), _Blob("Object Descriptor")])
+    assert "Object Descriptor" in fake.written[-1]
+
+
+def test_wps_art_formats_are_dropped(monkeypatch):
+    """**回归测试**：WPS Art 族内部格式（Art::Text/Art::GVML）不交付。
+
+    真机实验（2026-10，WPS 演示形状内文字 + 剔除矩阵）：交付的剪贴板里只要带
+    `Art::Text ClipFormat`，对端 WPS 就走内部路径读取，结果是**空文本框**——
+    17 个变体里只有剔除它的那个能粘出文字。Art::* 给活进程之间的远程读取用，
+    跨机只剩危害；剔除后 RTF/HTML/纯文本回退路径正常。
+    """
+    fake = _FakeClipboard()
+    fake.install(monkeypatch)
+    sync = _make_sync()
+
+    sync._apply_remote(
+        0,
+        [
+            _Blob("CF_UNICODETEXT"),
+            _Blob("Rich Text Format"),
+            _Blob("HTML Format"),
+            _Blob("Art::Text ClipFormat"),
+            _Blob("Art::GVML ClipFormat"),
+        ],
+    )
+    written = fake.written[-1]
+    assert "Art::Text ClipFormat" not in written and "Art::GVML ClipFormat" not in written
+    assert "CF_UNICODETEXT" in written and "Rich Text Format" in written, "回退表示不能丢"
+
+
 def test_built_file_clipboard_writes_no_shell_idlist():
     """**回归测试**：给本地文件拼剪贴板时**只能**写这两个格式。
 

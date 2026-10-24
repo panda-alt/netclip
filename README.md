@@ -8,7 +8,8 @@
 |---|---|---|---|
 | 剪贴板文字同步 | 🟢 | 🟢 | 🟢 |
 | 保留Word 格式 | 🟢 | 🔴 仅纯文本 | 🔴 仅纯文本 |
-| MathType 公式 | 🔴（token燃烧中） | 🔴 | 🔴 |
+| MathType 公式 | 🟢 可编辑公式 | 🔴 | 🔴 |
+| PPT 形状 | 🟡 形状退化为图片，形状内文字可正常粘贴 | 🔴 | 🔴 |
 | 多文件复制粘贴 | 🟢 任意数量，大小上限可配置 | 🟡 仅实验性单文件拖放 | 🟡 仅单文件且有 100MB 上限 |
 | 稳定性 | 🟢 断线自动重连 | 🟡 输入稳定；图片和大剪贴板有较多失效反馈（[#7255](https://github.com/deskflow/deskflow/issues/7255)、[讨论 #9395](https://github.com/deskflow/deskflow/discussions/9395)） | 🟡 有剪贴板用一段时间后失效、需重启服务的用户反馈（[PowerToys #30259](https://github.com/microsoft/PowerToys/issues/30259)） |
 | 典型内存占用 | 🟢 ~14 MB（本机实测，空闲常驻） | 🟢 数十 MB（单进程） | 🟡 多进程合计常超 100 MB，偶发内存泄漏反馈（[PowerToys #43581](https://github.com/microsoft/PowerToys/issues/43581)） |
