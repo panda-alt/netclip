@@ -19,10 +19,35 @@ import threading
 import time
 from typing import List, Optional
 
-from . import __version__
-from .config import Config, ConfigError, find_config, from_dict, load, resource_path
-from .log import setup_logging
-from .protocol import Frame
+
+def _early_hide_console_from_argv() -> bool:
+    """在**导入任何重东西之前**处理 `--hidden`。
+
+    这件事必须在模块导入期就做：控制台窗口是系统在 `main()` 跑起来之前建好的，
+    越晚调用 `ShowWindow(SW_HIDE)`，用户看到那个黑窗口闪的时间就越长。所以这里
+    直接扫 `sys.argv`（此时 argparse 还没解析），而不用等 `parse_args()`，
+    并且放在 `.config` / `.log` 这些重导入**之前**。
+
+    `python -m netclip --hidden` 和 `netclip.exe --hidden` 都会走到这里
+    （两者都是把本模块当 `__main__` 执行）。
+    """
+    if "--hidden" not in sys.argv:
+        return False
+    try:
+        from .win import winapi as _w
+
+        return _w.hide_console_window()
+    except Exception:  # pragma: no cover - 隐藏失败绝不能影响启动
+        return False
+
+
+#: `--hidden` 是否真的把控制台藏掉了，等日志系统就绪后再写进日志
+_HIDDEN_NOTE = "控制台窗口已隐藏（--hidden）" if _early_hide_console_from_argv() else ""
+
+from . import __version__  # noqa: E402 - 故意放在隐藏控制台之后
+from .config import Config, ConfigError, find_config, from_dict, load, resource_path  # noqa: E402
+from .log import setup_logging  # noqa: E402
+from .protocol import Frame  # noqa: E402
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -32,12 +57,16 @@ EXIT_CONFIG = 2
 _DPI_NOTE = ""
 
 
-def _log_geometry_facts(log) -> None:
+def _log_geometry_facts(log, cfg=None) -> None:
     """把几何相关的"环境事实"一次性打进日志。
 
     这几行是排查鼠标问题时的第一现场：DPI 感知级别、缩放比、主屏/虚拟桌面尺寸。
     真机上就出现过"进程报 1280x800 而显示器其实是 1920x1200"（差 1.5 倍缩放）
     的情况，只凭现象完全看不出来，必须把这些原始数字留档。
+
+    传了 `cfg` 时还会额外打印**这次启动实际要用的那个矩形**、它的来源、以及握手时
+    会广播给对端的值 —— 这三者在"屏幕尺寸会变"的机器上（接了虚拟显示器/远程工具的
+    IDD）可能不是同一个数，落点算错时这是唯一能对上账的证据。
     """
     if sys.platform != "win32":  # pragma: no cover - 仅 Windows
         return
@@ -50,6 +79,8 @@ def _log_geometry_facts(log) -> None:
     except Exception:  # pragma: no cover
         dpi = 0
     log.info("DPI 感知: %s", _DPI_NOTE or "未设置")
+    if _HIDDEN_NOTE:
+        log.info(_HIDDEN_NOTE)
     log.info(
         "屏幕(进程视角): 主屏 %dx%d @ (%d,%d) | 虚拟桌面 %dx%d @ (%d,%d) | 系统 DPI %d (%.2fx) | 显示器数 %d",
         sw,
@@ -64,16 +95,81 @@ def _log_geometry_facts(log) -> None:
         dpi / 96.0 if dpi else 0.0,
         w.monitor_count(),
     )
+    #: 逐块列出显示器。虚拟桌面尺寸对不上时（幽灵显示器 / 扩展屏残留）必须能一眼看出来，
+    #: 否则现象只会表现为"从中间出去、却出现在对端屏幕的边上"，完全指不到分辨率。
+    log.info("逐块显示器: %s", w.describe_monitors())
+    log.info("显示适配器: %s", w.describe_display_devices())
+    virtuals = w.virtual_display_names()
+    if virtuals:
+        #: 这一条是真机案例的直接解药：那台机器装了 ToDesk / 向日葵(OrayIddDriver) /
+        #: GameViewer 三套虚拟显示驱动，其中一块是**活动**的、和真实屏一起撑着虚拟桌面，
+        #: 于是 2560x1440 的屏被算成 5120x1440，穿越落点全挤到真实屏右边。
+        #: 活动的虚拟屏和真屏在系统 API 里长得一样（虚拟桌面 == 逐块拼出来的范围），
+        #: 所以只能靠**设备名**把它们点出来。
+        log.warning(
+            "检测到活动的**虚拟显示器**：%s。这类驱动（ToDesk / 向日葵 OrayIddDriver / "
+            "GameViewer 等远程工具带的 IDD）会给自己挂一块屏，通常照主屏分辨率"
+            "镜像，虚拟桌面于是变成「两块屏拼起来」的宽度 —— 对端按这个虚大的尺寸算穿越落点，"
+            "落点就会全挤到真实屏的边上（现象：从本机中间出去、却出现在对端屏幕的右端）。"
+            "建议：在那些远程工具的设置里关掉虚拟屏/隐私屏，或在设备管理器里停用不用的虚拟显示"
+            "适配器；不改系统的，就在本机 config.toml 里写 layout.local_screen 指定真正要用的屏。",
+            "、".join(virtuals),
+        )
+    if w.virtual_screen_matches_monitors() is False:
+        log.warning(
+            "虚拟桌面 %dx%d 比逐块显示器拼出来的范围大 —— Windows 里存在**实际看不到的**"
+            "显示区域（幽灵显示器 / 投影或扩展屏残留）。对端会按这个虚大的尺寸算穿越落点，"
+            "结果被钳到屏幕边上（现象：从中间出去却出现在边上）。"
+            "到「显示设置」里把多余的那块屏断开/停用，或在两侧的 config.toml 里显式写"
+            "layout.local_screen 指定真正要用的那块屏。",
+            vw,
+            vh,
+        )
+
+    if cfg is None:
+        return
+    #: 这次启动**实际会用**的那个矩形、它的来源、以及握手会广播给对端的值。
+    #: 三者必须一致；不一致就说明"屏幕尺寸在启动前后变了"或"两边用了不同的算法"，
+    #: 落点算错时靠这几行对账（真机排查"从中间出去却落在边上"就是靠它）。
+    configured = cfg.layout.local_screen
+    if configured is not None:
+        lx, ly, lw, lh = configured.as_tuple()
+        source = "配置里的 layout.local_screen"
+    else:
+        lx, ly, lw, lh = vx, vy, vw, vh
+        source = "自动探测虚拟桌面"
+    log.info("本机几何: local=(%d,%d %dx%d)  来源=%s", lx, ly, lw, lh, source)
+    log.info("握手广播: screen=[%d, %d, %d, %d]", lx, ly, lw, lh)
+    if virtuals and (lw, lh) == (vw, vh) and vw > sw:
+        log.warning(
+            "本机几何用的是**整个虚拟桌面** %dx%d，比主屏 %dx%d 宽 —— 而这里检测到活动的"
+            "虚拟显示器。如果穿越落点被钳到边上，就是这一条：把它写死成 "
+            "layout.local_screen = [%d, %d, %d, %d] 即可。",
+            vw,
+            vh,
+            sw,
+            sh,
+            sx,
+            sy,
+            sw,
+            sh,
+        )
 
 
 def _log_privilege_fact(log) -> None:
-    """记下本进程的权限级别。
+    """记下本进程的权限级别，以及**两条不同层次的系统边界**。
 
-    **这是"鼠标碰到任务管理器就卡住"的第一现场证据。** Windows 的 UIPI 规定，
-    未提权进程的低级钩子/`SendInput` 对已提权窗口无效 —— 钩子被系统屏蔽后我们
-    根本收不到事件，转发链从源头断开，看起来就是"卡住"。这是系统限制（Deskflow
-    #8611、QQ 远程桌面同样如此），唯一解法是 netclip 自己提权运行。
-    把级别写进日志，下次遇到这个现象就不用再去翻鼠标算法了。
+    排查"鼠标卡住"时必须先分清是哪一条，因为解法完全不同：
+
+    1. **UIPI**（用户界面特权隔离）：未提权的进程，钩子和 `SendInput` 对**已提权
+       窗口**无效。解法：netclip 自己提权运行（高完整性 -> 低完整性是允许的）。
+    2. **安全桌面**（`PromptOnSecureDesktop`）：UAC 提权提示弹出时，系统把输入切到
+       `Winlogon` 桌面，普通桌面上安装的钩子和 `SendInput` **一律无效 —— 提权也无效**。
+       这是防"自动点掉提权提示"的设计（Deskflow #8611、Synergy 文档里都写着）。
+       解法只有两个：让 UAC 提示不走安全桌面（UAC 设置里"不调暗桌面"那一档），
+       或者干脆避免弹 UAC（自启里就带上最高权限）。
+
+    把这两条都写进日志，用户遇到"卡住"能立刻对上号，而不是又去翻鼠标算法。
     """
     if sys.platform != "win32":  # pragma: no cover - 仅 Windows
         return
@@ -84,14 +180,43 @@ def _log_privilege_fact(log) -> None:
     except Exception as exc:  # pragma: no cover
         log.info("权限级别: 读取失败（%s）", exc)
         return
+
+    try:
+        uiaccess = w.has_uiaccess()
+    except Exception:  # pragma: no cover
+        uiaccess = False
+    log.info("UIAccess: %s", "**是**（可越过 UIPI）" if uiaccess else "否（默认）")
+
     if elevated:
         log.info("权限级别: 管理员（高完整性）—— 可控制任务管理器等提权窗口")
     else:
         log.info(
             "权限级别: 普通用户 —— 受 Windows UIPI 限制，任务管理器等**提权窗口**收不到"
-            "转发的鼠标/键盘（现象：移到那个窗口上就卡住）。需要控制它们时用 start.bat "
-            "第 10 项以管理员重启，或用第 9 项安装【最高权限】自启。"
+            "转发的鼠标/键盘（现象：移到那个窗口上就卡住）。需要控制它们时，"
+            "以管理员权限运行同目录的 install.ps1 安装【最高权限】自启。"
         )
+
+    if not elevated:
+        return
+    #: 只有提权运行时"UAC 提示点不到"才让人意外 —— 普通用户本来就点不到。
+    try:
+        secure = w.uac_prompts_use_secure_desktop()
+    except Exception:  # pragma: no cover
+        secure = None
+    if secure is None:
+        return
+    if secure:
+        log.warning(
+            "UAC 提权提示走**安全桌面**（PromptOnSecureDesktop=1，系统默认）："
+            "提示弹出时输入被切到 Winlogon 桌面，netclip 的钩子和注入在那里**一律无效"
+            "（提权也一样）** —— 现象是鼠标移到那台机器上就卡住、点什么都没反应。"
+            "这是 Windows 的设计，不是 netclip 的缺陷。"
+            "想让 netclip 能操作 UAC 提示：把 UAC 滑块调到「仅在应用尝试更改时通知我"
+            "（不要调暗我的桌面）」那一档（等价于 PromptOnSecureDesktop=0），"
+            "提示就会留在普通桌面上，提权运行的 netclip 就能点它了。"
+        )
+    else:
+        log.info("UAC 提权提示不走安全桌面（PromptOnSecureDesktop=0）—— 提权运行的 netclip 可以操作它")
 
 
 def _files_ready(holder: dict, paths: "list[str]") -> None:
@@ -132,6 +257,35 @@ def cmd_check(cfg: Config) -> int:
     ports = cfg.network.ports()
     for name, (local, peer) in ports.items():
         print("  %-6s 本地监听 %d  ->  对端 %d" % (name, local, peer))
+    if sys.platform == "win32":
+        from .win import winapi as w
+
+        px, py, pw, ph = w.get_screen_rect()
+        vx, vy, vw, vh = w.get_virtual_screen_rect()
+        print("\n本机屏幕（进程视角）:")
+        print("  主屏     : %dx%d @ (%d,%d)" % (pw, ph, px, py))
+        print("  虚拟桌面 : %dx%d @ (%d,%d)" % (vw, vh, vx, vy))
+        print("  显示器数 : %d" % w.monitor_count())
+        print("  逐块     : %s" % w.describe_monitors())
+        print("  适配器   : %s" % w.describe_display_devices())
+        virtuals = w.virtual_display_names()
+        if virtuals:
+            print(
+                "  ★ 检测到活动的虚拟显示器：%s\n"
+                "    它们（ToDesk / 向日葵 OrayIddDriver / GameViewer 这类远程工具带的 IDD）会\n"
+                "    给自己挂一块屏、通常照主屏分辨率镜像，虚拟桌面于是变成两块屏拼起来的宽度。\n"
+                "    对端按这个虚大的尺寸算穿越落点，落点会全挤到真实屏的边上。\n"
+                "    解法：在那些远程工具里关掉虚拟屏/隐私屏，或在设备管理器里停用不用的虚拟显示\n"
+                "    适配器；不改系统的就在本机 config.toml 里写 layout.local_screen 指定真实屏。"
+                % "、".join(virtuals)
+            )
+        if w.virtual_screen_matches_monitors() is False:
+            print(
+                "  ★ 虚拟桌面比逐块显示器拼出来的范围大：Windows 里有实际看不到的显示区域\n"
+                "    （幽灵显示器 / 投影残留）。对端按这个虚大的尺寸算落点，会被钳到屏幕边上，\n"
+                "    现象是「从中间出去却出现在边上」。去显示设置里断开多余那块屏，或在本机\n"
+                "    config.toml 里写 layout.local_screen 指定真正要用的屏。"
+            )
     print("\n几何预演:")
     from .core.session import Session
 
@@ -254,7 +408,7 @@ def cmd_gen_config(path: str, force: bool) -> int:
     else:
         target.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
     print("已生成 %s" % target)
-    print("请至少修改 network.peer_ip 和 security.psk，然后运行 python -m netclip")
+    print("请至少修改 network.peer_ip 和 security.psk，然后启动 netclip（netclip.exe 或 python -m netclip）")
     return EXIT_OK
 
 
@@ -276,6 +430,44 @@ psk = "change-me-please"
 # --------------------------------------------------------------------- 主运行
 
 
+def _arm_freeze_dump(seconds: float, log) -> None:
+    """按 `--freeze-dump` 打开"卡死取证"。
+
+    **为什么这一个必须留在软件里**（而剪贴板探查是独立脚本）：它要 dump 的是
+    **本进程**所有线程的调用栈。进程整个卡死时，外部脚本根本连不上来 —— 只能由
+    进程自己安排。`faulthandler` 用的是**独立的 C 线程**，**不需要 GIL**，
+    所以即使所有 Python 线程都冻住，它照样能写出每个线程停在哪个调用上。
+
+    **为什么需要它**：真机上出现过"整个进程没声了" —— 日志一个字都不再写（连每 60 秒
+    必打的状态行都停了）、鼠标完全不能动，只能杀掉才恢复。那种卡死下 Python 层的日志
+    全部失效，事后翻日志什么都看不出来。
+
+    写**单独一个文件**而不是进日志：日志会轮转，混进去的大段栈会把日志冲乱，
+    而且轮转时可能正好把它切走。
+    """
+    if seconds <= 0 or seconds is None:
+        return
+    from .config import app_dir
+
+    try:
+        import faulthandler
+
+        path = app_dir() / "netclip-freeze.txt"
+        stream = open(path, "a", encoding="utf-8", buffering=1)
+        faulthandler.enable(file=stream, all_threads=True)
+        stream.write(
+            "\n===== 卡死取证已开启：每 %g 秒 dump 一次全部线程的调用栈 =====\n"
+            "（正常运行时也会定时出现，它只是当时各线程在哪的快照；\n"
+            "  真正要看的是**卡住之后**那几份 —— 每次内容都一样，就说明卡死了。）\n"
+            % (seconds,)
+        )
+        stream.flush()
+        faulthandler.dump_traceback_later(seconds, repeat=True, file=stream)
+        log.info("卡死取证已开启：每 %g 秒写一次线程栈到 %s", seconds, path)
+    except Exception:
+        log.warning("无法开启卡死取证（faulthandler 不可用）", exc_info=True)
+
+
 def cmd_run(args: argparse.Namespace, cfg: Config) -> int:
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -291,7 +483,8 @@ def cmd_run(args: argparse.Namespace, cfg: Config) -> int:
         cfg.logging.backups,
     )
     log.info("netclip %s 启动", __version__)
-    _log_geometry_facts(log)
+    _arm_freeze_dump(args.freeze_dump, log)
+    _log_geometry_facts(log, cfg)
     _log_privilege_fact(log)
     if args.port_offset:
         log.info(
@@ -488,6 +681,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--log-level", default=None, help="覆盖日志级别: DEBUG/INFO/WARNING/ERROR")
     parser.add_argument("--no-log-file", action="store_true", help="不写日志文件，只输出到控制台")
     parser.add_argument("--no-tray", action="store_true", help="禁用系统托盘图标")
+    parser.add_argument(
+        "--hidden",
+        action="store_true",
+        help="启动后立刻隐藏控制台窗口（计划任务用；实际隐藏发生在模块导入期，这里只是为了出现在 --help 里）",
+    )
     parser.add_argument("--check", action="store_true", help="只校验配置并打印解析结果，然后退出")
     parser.add_argument("--gen-config", nargs="?", const="config.toml", default=None, metavar="PATH", help="生成默认配置文件")
     parser.add_argument("--force", action="store_true", help="--gen-config 时覆盖已存在的文件")
@@ -507,6 +705,14 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=0,
         help="把监听端口和对端端口整体偏移这么多（同一台机器上跑两个实例做联调时用）",
+    )
+    parser.add_argument(
+        "--freeze-dump",
+        type=float,
+        default=0.0,
+        metavar="SECONDS",
+        help="每 N 秒把所有线程的调用栈写进 netclip-freeze.txt（0=关闭）。"
+        "排查「整个进程卡死、连日志都不写」时用。",
     )
     return parser
 

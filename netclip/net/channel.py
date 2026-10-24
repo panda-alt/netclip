@@ -146,6 +146,8 @@ class ChannelConfig:
     accept_peer: bool = True
     #: 握手时捎带给对端的信息
     local_screen: Optional[List[int]] = None
+    #: 本机共享边上允许进出的区间（比例），告诉对端它算落点用
+    shared_band: "Optional[List[float]]" = None
     peer_position: str = ""
     #: 整条链路的逐条日志（`netclip.debug.chain.ChainLog`）；None 表示不记
     chain: Optional[Any] = None
@@ -508,13 +510,29 @@ class Channel:
 
     # ------------------------------------------------------------ 握手
 
-    async def _handshake(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> Dict[str, Any]:
-        extra: Dict[str, Any] = {"channel": self.cfg.name}
+    def _handshake_info(self) -> Dict[str, Any]:
+        """握手要捎带的**本机信息**（`HELLO` 和 `HELLO_ACK` 带的是同一份）。
+
+        抽成独立函数是为了能被单测直接断言"到底发了什么"。这套字段真机上吃过亏：
+        早期只在用户显式配了 `local_screen` 时才发分辨率，自动探测的那台什么都不发，
+        对端就一直用配置里的兜底值，而且错得没有任何日志痕迹。
+
+        `band` 同理：本机共享边上允许鼠标进出的区间，对端算穿越落点要用它。
+        """
+        info: Dict[str, Any] = {}
         if self.cfg.local_screen:
-            extra["screen"] = list(self.cfg.local_screen)
+            info["screen"] = list(self.cfg.local_screen)
+        if self.cfg.shared_band:
+            # 转成 float：TOML 里写 [0, 1] 会解析成 int，直接发出去对端拿到的是 int
+            info["band"] = [float(v) for v in self.cfg.shared_band]
         if self.cfg.peer_position:
             # 告诉对端"我们认为你在我的哪一侧"，便于握手后校验两侧配置是否互为镜像
-            extra["peer_position"] = self.cfg.peer_position
+            info["peer_position"] = self.cfg.peer_position
+        return info
+
+    async def _handshake(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> Dict[str, Any]:
+        extra: Dict[str, Any] = {"channel": self.cfg.name}
+        extra.update(self._handshake_info())
 
         hello = make_hello(self.cfg.device_name, self.cfg.psk, extra)
         writer.write(hello.encode())
@@ -534,10 +552,7 @@ class Channel:
                     await writer.drain()
                     raise ProtocolError("协议版本不一致: 对端 v%s 本机 v%d" % (body.get("v"), PROTOCOL_VERSION))
                 ack = {"v": PROTOCOL_VERSION, "name": self.cfg.device_name}
-                if self.cfg.local_screen:
-                    ack["screen"] = list(self.cfg.local_screen)
-                if self.cfg.peer_position:
-                    ack["peer_position"] = self.cfg.peer_position
+                ack.update(self._handshake_info())
                 writer.write(Frame(MsgType.HELLO_ACK, ack).encode())
                 await writer.drain()
                 return body

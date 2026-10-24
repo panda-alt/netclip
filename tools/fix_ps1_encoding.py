@@ -10,7 +10,7 @@ UTF-8 读取 .ps1**，而是按系统 ANSI 代码页（中文机器上是 GBK）
 
 用法::
 
-    python tools/fix_ps1_encoding.py start.ps1 [more.ps1 ...]
+    python tools/fix_ps1_encoding.py install.ps1 [more.ps1 ...]
 """
 
 from __future__ import annotations

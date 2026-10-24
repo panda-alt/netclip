@@ -1,6 +1,9 @@
 # 打包产物
 build/
 dist/
+#: `build_exe.py --outdir <别的目录>` 的产物（默认目录被占用时的备用出口）
+dist_build/
+netclip-freeze.txt
 
 # Python 缓存
 __pycache__/

@@ -31,7 +31,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 # --------------------------------------------------------------- 方位常量
 
@@ -119,6 +119,40 @@ ALIGN_START = "start"
 ALIGN_END = "end"
 VALID_ALIGNMENTS = (ALIGN_CENTER, ALIGN_START, ALIGN_END)
 
+#: 共享边可用区间的默认值：**整条边**。
+#:
+#: 两边的区间按比例一一对应，所以 [0,1] ↔ [0,1] 就是"整条边对整条边"：
+#: 本机 0 对应对端 0、本机末端对应对端末端，**没有死区**（代价是不再是 1:1，
+#: 两边尺寸不同时按比例缩放）。想恢复旧的"居中对齐 + 中间一段 1:1"就用
+#: `shared_band` 显式指定那一段（见 `_shared_interval`）。
+BAND_FULL = (0.0, 1.0)
+
+#: `shared_band` 的最小跨度。再窄就把共享边变成了"针眼"：本机一点点抖动
+#: 在对端会被放大成整条边的大范围移动，反而更难用。
+MIN_BAND_SPAN = 0.2
+
+
+def normalize_band(band: Any) -> "Tuple[float, float]":
+    """把 `shared_band` 配置规整成 `(lo, hi)`，非法就抛 `ValueError`。
+
+    约束（配置里写错时会直接报出来，而不是悄悄用一个诡异的几何）：
+    `0 <= lo < hi <= 1`，且 `hi - lo >= MIN_BAND_SPAN`。
+    `None` 表示没配 -> 整条边 `[0, 1]`。
+    """
+    if band is None:
+        return BAND_FULL
+    try:
+        lo, hi = float(band[0]), float(band[1])
+    except (TypeError, ValueError, IndexError):
+        raise ValueError("shared_band 必须是两个数，例如 [0.0, 1.0]")
+    if not (0.0 <= lo < hi <= 1.0):
+        raise ValueError("shared_band 必须满足 0 <= 下限 < 上限 <= 1（收到 %r）" % (list(band),))
+    if hi - lo < MIN_BAND_SPAN:
+        raise ValueError(
+            "shared_band 的跨度不能小于 %.2f（收到 %.3f）：太窄会把共享边变成针眼" % (MIN_BAND_SPAN, hi - lo)
+        )
+    return (lo, hi)
+
 
 class ScreenLayout:
     """管理本机/对端屏幕几何与穿越判定。
@@ -140,6 +174,8 @@ class ScreenLayout:
         edge_band_px: int = 2,
         warp_inset_px: int = 8,
         alignment: str = ALIGN_CENTER,
+        shared_band: "Any" = None,
+        peer_band: "Any" = None,
     ) -> None:
         if peer_position not in VALID_POSITIONS:
             raise ValueError("非法 peer_position: %r（可选 %s）" % (peer_position, ", ".join(VALID_POSITIONS)))
@@ -154,6 +190,10 @@ class ScreenLayout:
         self.peer = peer_rect
         self.peer_position = peer_position
         self.alignment = alignment
+        #: 本机共享边上允许进出的区间（比例）—— 见 `_shared_interval`
+        self.shared_band = normalize_band(shared_band)
+        #: 对端那一侧的区间，握手时由对端告知
+        self.peer_band = normalize_band(peer_band)
         self.edge_band_px = max(0, int(edge_band_px))
         self.warp_inset_px = max(0, int(warp_inset_px))
         # 穿越后的锁定期：刚穿越完的这段时间内不判反向穿越，避免在共享边上弹跳
@@ -367,31 +407,60 @@ class ScreenLayout:
     # ------------------------------------------------------------ 分支区间
 
     def _shared_interval(self) -> Optional[Tuple[int, int, int, int]]:
-        """算出共享边上的重叠区间。
+        """共享边上的可用区间。
 
         返回 `(local_lo, local_hi, peer_lo, peer_hi)`，单位分别是各自的坐标系。
-        没有重叠（例如 4K 屏对上 800x600 且对齐方式导致完全不搭）则返回 None，
-        此时表现为"这条边不触发穿越"，而不是乱穿。
+
+        **语义（`layout.shared_band` 配置项）**：本机在自己的共享边上划出一段
+        `[lo, hi]`（用比例表示，`0.0` = 边的起点、`1.0` = 边的终点），只有落在这
+        一段里的位置才**能进出**；对端也划它自己的一段（握手时互相告知）。两段
+        **按比例一一对应**：本机那段的 30% 处 ↔ 对端那段的 30% 处。
+
+        于是三种典型用法（真机需求）：
+
+        | 本机 | 对端 | 效果 |
+        |---|---|---|
+        | `[0, 1]` | `[0, 1]` | 整条边对整条边，**无死区**（尺寸不同则按比例缩放） |
+        | `[0, 0.5]` | `[0, 0.5]` | 只有左半边能进出，两边位置对齐 |
+        | `[0.1, 0.9]` | `[0, 1]` | 两端各留 10% 死区，接近旧的居中对齐手感 |
+
+        没配就是 `[0, 1]`（`BAND_FULL`）。
         """
         if is_horizontal(self.peer_position):
-            local_lo, local_hi = self.local.y, self.local.bottom
-            peer_size, local_size = self.peer.h, self.local.h
+            local_base, local_size = self.local.y, self.local.h
+            peer_base, peer_size = self.peer.y, self.peer.h
         else:
-            local_lo, local_hi = self.local.x, self.local.right
-            peer_size, local_size = self.peer.w, self.local.w
+            local_base, local_size = self.local.x, self.local.w
+            peer_base, peer_size = self.peer.x, self.peer.w
 
-        offset = _alignment_offset(local_size, peer_size, self.alignment)
-        # 对端坐标系的起点换算到本机坐标系下是 `local_lo + offset`
-        # （因为 本机坐标 = 对端坐标 + offset）
-        peer_lo = local_lo + offset
-        peer_hi = peer_lo + peer_size
-
-        lo = max(local_lo, peer_lo)
-        hi = min(local_hi, peer_hi)
-        if hi <= lo:
+        lo, hi = self.shared_band
+        plo, phi = self.peer_band
+        local_lo = int(local_base + lo * local_size)
+        local_hi = int(local_base + hi * local_size)
+        peer_lo = int(peer_base + plo * peer_size)
+        peer_hi = int(peer_base + phi * peer_size)
+        if local_hi - local_lo < 1 or peer_hi - peer_lo < 1:
+            # 区间退化（屏幕太小 / 比例太窄）：表现为"这条边不触发穿越"，而不是乱穿。
             return None
-        peer_start = lo - peer_lo
-        return (lo, hi, peer_start, peer_start + (hi - lo))
+        return (local_lo, local_hi, peer_lo, peer_hi)
+
+    def local_band_span(self) -> Tuple[int, int]:
+        """本机共享边上可用区间的绝对坐标 `(lo, hi)`（沿共享边那条轴）。"""
+        if is_horizontal(self.peer_position):
+            base, size = self.local.y, self.local.h
+        else:
+            base, size = self.local.x, self.local.w
+        lo, hi = self.shared_band
+        return int(base + lo * size), int(base + hi * size)
+
+    def peer_band_span(self) -> Tuple[int, int]:
+        """对端共享边上可用区间的绝对坐标 `(lo, hi)`（对端自己的坐标系）。"""
+        if is_horizontal(self.peer_position):
+            base, size = self.peer.y, self.peer.h
+        else:
+            base, size = self.peer.x, self.peer.w
+        lo, hi = self.peer_band
+        return int(base + lo * size), int(base + hi * size)
 
     def _branch_ratio_y(self, y: int) -> Optional[float]:
         span = self._shared_interval()
@@ -440,31 +509,36 @@ class ScreenLayout:
         """
         inset = min(self.warp_inset_px, max(0, self.local.w // 2 - 1), max(0, self.local.h // 2 - 1))
         r = _clamp01(ratio)
+        _lo, _hi = self.local_band_span()
+        along = _lerp(_lo, max(_lo, _hi - 1), r)
         if from_side == RIGHT:
-            return self.local.right - 1 - inset, _lerp(self.local.y, self.local.bottom - 1, r)
+            return self.local.right - 1 - inset, along
         if from_side == LEFT:
-            return self.local.x + inset, _lerp(self.local.y, self.local.bottom - 1, r)
+            return self.local.x + inset, along
         if from_side == UP:
-            return _lerp(self.local.x, self.local.right - 1, r), self.local.y + inset
+            return along, self.local.y + inset
         if from_side == DOWN:
-            return _lerp(self.local.x, self.local.right - 1, r), self.local.bottom - 1 - inset
+            return along, self.local.bottom - 1 - inset
         raise ValueError("非法 from_side: %r" % from_side)
 
     def peer_entry_point(self, ratio: float, to_side: str) -> Tuple[int, int]:
         """算出"离开本机进入对端"时对端光标应该落在哪里（对端坐标系）。
 
         to_side 是**对端**的哪条边被进入，即与 peer_position 相反的边。
+        沿共享边那条轴落在**对端的 `peer_band` 区间内**（握手时它告诉我们的那一段）。
         """
         inset = min(self.warp_inset_px, max(0, self.peer.w // 2 - 1), max(0, self.peer.h // 2 - 1))
         r = _clamp01(ratio)
+        _lo, _hi = self.peer_band_span()
+        along = _lerp(_lo, max(_lo, _hi - 1), r)
         if to_side == LEFT:
-            return self.peer.x + inset, _lerp(self.peer.y, self.peer.bottom - 1, r)
+            return self.peer.x + inset, along
         if to_side == RIGHT:
-            return self.peer.right - 1 - inset, _lerp(self.peer.y, self.peer.bottom - 1, r)
+            return self.peer.right - 1 - inset, along
         if to_side == UP:
-            return _lerp(self.peer.x, self.peer.right - 1, r), self.peer.y + inset
+            return along, self.peer.y + inset
         if to_side == DOWN:
-            return _lerp(self.peer.x, self.peer.right - 1, r), self.peer.bottom - 1 - inset
+            return along, self.peer.bottom - 1 - inset
         raise ValueError("非法 to_side: %r" % to_side)
 
     def local_to_peer(self, px: int, py: int) -> Tuple[int, int]:
@@ -502,12 +576,19 @@ class ScreenLayout:
     def describe(self) -> str:
         axis = "水平" if is_horizontal(self.peer_position) else "垂直"
         zh = {"right": "右", "left": "左", "up": "上", "down": "下"}[self.peer_position]
-        return "对端在本机%s侧（%s轴穿越）| 本机=%s 对端=%s 边缘带宽=%dpx" % (
+        band = "本机%g~%g 对端%g~%g" % (
+            self.shared_band[0],
+            self.shared_band[1],
+            self.peer_band[0],
+            self.peer_band[1],
+        )
+        return "对端在本机%s侧（%s轴穿越）| 本机=%s 对端=%s 边缘带宽=%dpx 可用区间=%s" % (
             zh,
             axis,
             self.local,
             self.peer,
             self.edge_band_px,
+            band,
         )
 
 

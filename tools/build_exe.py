@@ -14,9 +14,8 @@ exe 照跑，`--selftest env` 还会报出内置的那个 Python 版本。
 ----------------------------------
 
 `--onefile` 每次启动都要把自己解压到 `%TEMP%\\_MEIxxxxxx`（约 11.8 MB）。
-正常退出会清掉，但**被强杀不会** —— 而 netclip 恰恰经常被强杀
-（`start.bat` 的第 3/4 项就是 `Stop-Process -Force`），一次一个 11.8 MB
-的垃圾目录，悄无声息地堆着（真机上实测堆了 6 个，70.9 MB）。
+正常退出会清掉，但**被强杀不会** —— 而 netclip 恰恰经常被强杀，
+一次一个 11.8 MB 的垃圾目录，悄无声息地堆着（真机上实测堆了 6 个，70.9 MB）。
 
 另外它启动还要慢 1~2 秒，而且**正在运行的那个实例依赖它的 `_MEI` 目录** ——
 清理临时文件时很容易误删到它（真机上就误删过一次）。
@@ -89,7 +88,11 @@ if __name__ == "__main__":
 '''
 
 
-def pyinstaller_command(onefile: bool, dist_dir: "Optional[Path]" = None) -> "list[str]":
+def pyinstaller_command(
+    onefile: bool,
+    dist_dir: "Optional[Path]" = None,
+    uiaccess: bool = False,
+) -> "list[str]":
     """拼出完整的 PyInstaller 命令行。
 
     单独抽成函数是为了能被测试**直接断言** —— 这里少一个选项都会出问题
@@ -97,6 +100,16 @@ def pyinstaller_command(onefile: bool, dist_dir: "Optional[Path]" = None) -> "li
 
     `dist_dir` 默认是 `dist/`；换一个目录主要是给"默认目录正被占用"这种情况留条路
     （托盘里的 netclip.exe 开着 `dist\\netclip` 时，那边的文件删不掉）。
+
+    `uiaccess=True` 加上 `--uac-uiaccess`（在清单里写 `uiAccess="true"`）。
+    **光有这个选项不会生效** —— Windows 对申请 UIAccess 的交互式程序强制校验两条：
+
+      * **必须有数字签名**（这条与"安全目录"策略无关，永远查）；
+      * 必须放在**安全目录**里（`%ProgramFiles%`、`%ProgramFiles(x86)%`、
+        `%SystemRoot%\\system32%`，默认策略下是硬要求）。
+
+    两条都满足，进程才会带上 UIAccess 标志、从而越过 UIPI。启动日志里
+    `UIAccess:` 那一行会告诉你到底生效没有。自用工具不值得为它买证书，所以默认关。
     """
     command = [
         sys.executable,
@@ -121,6 +134,8 @@ def pyinstaller_command(onefile: bool, dist_dir: "Optional[Path]" = None) -> "li
         "--specpath",
         str(BUILD_DIR),
     ]
+    if uiaccess:
+        command.append("--uac-uiaccess")
 
     #: 图标用仓库里的 `assets/netclip.ico`（`tools/make_icon.py` 从 PNG 生成，
     #: 多尺寸：托盘取 32、资源管理器取 32/48、大图标视图取 256）。
@@ -226,6 +241,11 @@ def main(argv: "list[str] | None" = None) -> int:
     )
     parser.add_argument("--keep-build", action="store_true", help="保留 build/ 中间产物")
     parser.add_argument(
+        "--uiaccess",
+        action="store_true",
+        help="清单里申请 UIAccess（要**签名** + 放在 %%ProgramFiles%% 才生效；见 pyinstaller_command 的说明）",
+    )
+    parser.add_argument(
         "--outdir",
         default="",
         help="换个输出目录（默认 dist/）。默认目录被占着删不掉时用得上。",
@@ -256,7 +276,7 @@ def main(argv: "list[str] | None" = None) -> int:
         print("打包中止：%s" % exc, file=sys.stderr)
         return 1
 
-    cmd = pyinstaller_command(args.onefile, dist_dir)
+    cmd = pyinstaller_command(args.onefile, dist_dir, uiaccess=args.uiaccess)
     print("=== 打包（%s）===" % ("单文件" if args.onefile else "目录版"))
     print("  " + " ".join(cmd[2:]))
     result = subprocess.run(cmd, cwd=str(ROOT))
@@ -267,6 +287,15 @@ def main(argv: "list[str] | None" = None) -> int:
     restored = _write_preserved(target, saved)
     if restored:
         print("\n已把 %s 原样放回 %s" % ("、".join(restored), target))
+
+    #: 一键安装/卸载脚本，放进包里 —— 用户复制走整个文件夹后，右键 install.ps1
+    #: 就能完成开机自启，不需要再照着文档手动建计划任务。
+    for helper in ("install.ps1", "uninstall.ps1"):
+        source = ROOT / helper
+        if source.is_file():
+            shutil.copy2(source, target / helper)
+        else:
+            print("警告: 找不到 %s，包里将没有一键安装脚本" % helper, file=sys.stderr)
 
     if not args.keep_build:
         shutil.rmtree(BUILD_DIR / "pyinstaller", ignore_errors=True)
@@ -295,6 +324,7 @@ def main(argv: "list[str] | None" = None) -> int:
     print("    netclip.exe                  # 启动")
     print("")
     print("  自检: netclip.exe --selftest keys --seconds 8")
+    print("  无窗口开机自启: 双击包里的 install.ps1（等价于计划任务指向 netclip.exe --hidden）")
     print("  完整路径: %s" % exe)
     return 0
 

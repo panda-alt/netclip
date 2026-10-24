@@ -40,9 +40,40 @@ log = logging.getLogger("netclip.core.router")
 #:
 #: 穿越进对端之后光标会被钉在共享边附近（`warp_inset_px`）。如果这时用户只是
 #: 抖了一下、或者系统补了个反向小位移，就立刻判成"想回来"，手感会变成
-#: "刚过去就被弹回来"。所以要求光标先离共享边超过这个距离（置上
-#: `_left_entry_edge`），才允许 `_pegged_at_shared_edge` 触发返回。
+#: "刚过去就被弹回来"。所以要求**先证明用户是真的想回来**，才允许
+#: `_pegged_at_shared_edge` 触发返回。两种证明方式满足其一即可：
+#:
+#: * 光标深入过对端超过这个距离（`_left_entry_edge`）；
+#: * **或者**光标贴在共享边上、朝外累计推了 `_PEG_RETURN_PX` 像素
+#:   （`_pegged_outward_px`）。
+#:
+#: 为什么必须有第二种：进入对端时的落点离共享边只有 `warp_inset_px`（8px）。
+#: 如果用户是"慢慢挤过去"的（穿过来的那一刻就停手了），模型只深入了 8px，
+#: 第一种永远不成立；而用户想回来时只会**朝外**推、不会先往深里走 ——
+#: 于是光标被钳在共享边上、什么都不会发生，日志里也一个字没有。
+#: 真机现象（用户原话）："鼠标缓慢靠近边缘，或者先在边缘停一会儿再继续往外推，
+#: 就无法穿越回主机；只能把鼠标移开（往里）重新触发。"
 _ENTRY_EDGE_SLACK = 32
+
+#: "贴边朝外推"要累计多少像素才认定用户是想回来（`_pegged_outward_px`）。
+#:
+#: 比 `_ENTRY_EDGE_SLACK` 小是刻意的：**深度**那条路要证明"我确实接管了对端屏幕"，
+#: 所以苛刻；而**累计**这条路自带清机制 —— 只要有一帧不是朝外（往里挪了一点）
+#: 就立刻清零，手抖根本累不上去。所以这里只要"持续朝外推了一小段"就够。
+#:
+#: 数值与手感（鼠标低速推时每帧位移小，累计得慢）::
+#:
+#:     每帧 1px  -> 12 帧。125Hz 报告率下约 96ms，1000Hz 下约 12ms
+#:     每帧 2px  ->  6 帧。约 48ms / 6ms
+#:     每帧 8px  ->  2 帧。约 16ms / 2ms
+#:     每帧 40px ->  1 帧（立即）
+#:
+#: 也就是说最坏情况多等约 0.1 秒，而"外 1px、内 1px"的手抖永远到不了 12。
+_PEG_RETURN_PX = 12
+
+#: 核对"穿越落点"时允许的偏差（像素）。`SetCursorPos` 在缩放 / 多屏边界上允许
+#: 1~2 px 的取整差，超过这个数就说明落点被系统钳住了（屏幕尺寸报错）。
+_WARP_LANDING_TOLERANCE = 4
 
 
 def _opposite(position: str) -> str:
@@ -269,6 +300,10 @@ class InputRouter:
         #: 入口点本身就贴在共享边上，没有这个标记的话刚进去的一个抖动就会
         #: 立刻把控制权又拿回来（见 `_pegged_at_shared_edge`）。
         self._left_entry_edge = False
+        #: REMOTE 期间"贴着共享边朝外累计推了多少像素"。与 `_left_entry_edge` 互为
+        #: 替补：浅入（只进去几像素）时前者永远不成立，靠它才回得来。
+        #: 见 `_ENTRY_EDGE_SLACK`。
+        self._pegged_outward_px = 0
         #: 我们自己模拟的对端光标位置（对端坐标系），便于诊断输出
         self._peer_x = 0
         self._peer_y = 0
@@ -282,6 +317,8 @@ class InputRouter:
         self._mods_down_set: Set[int] = set()
         #: 状态切换的环形记录（见 `_trace`）
         self._trace_buf: List[str] = []
+        #: 边缘诊断的节流时间戳（见 `_diagnose_edge_block`）
+        self._edge_diag_ts = 0.0
 
         self._local_hotkeys = [k for k in (local_hotkeys or ()) if k]
         self._bindings: List[HotkeyBinding] = []
@@ -505,34 +542,104 @@ class InputRouter:
             self._forward_remote_move(event)
             return
 
+        #: **每一条"没穿越"的路径都必须把虚拟光标拉回屏幕内**（见
+        #: `_pull_virtual_cursor_inside`）。这里刻意把闸门写成"先算原因、最后统一收尾"，
+        #: 而不是一路 `return` —— 早期版本就是在闸门处直接 return，于是**闸门关着的时候
+        #: 那几帧会把虚拟光标推到边界外面**，而 `detect_crossing` 的判据是
+        #: `prev < 边界 <= cur`，`prev` 一旦跑到外面就**永远**不成立。
+        #
+        #: 真机现象（用户原话）："鼠标缓慢靠近边缘，或者先在边缘停一会儿再往外推，
+        #: 就穿不回主机了"。机理就是：停/慢的时候恰好有一帧撞上冷却或防抖闸门，
+        #: 那一帧的位移被吞掉、虚拟光标被留在边界外，之后无论怎么推都差着这一帧。
+        blocked = ""
         if not self._enabled or not self._remote_ready:
-            self._why("暂停中或对端不可用（enabled=%s 对端可用=%s）" % (self._enabled, self._remote_ready))
-            return
-        if time.monotonic() - self._last_switch_ts < self.switch_cooldown_sec:
-            self._why("切换冷却期内（本机刚切换过）")
-            return
-        if time.monotonic() < self._armed_at:
-            self._why("防抖解锁等待中（刚穿越完）")
-            return
+            blocked = "暂停中或对端不可用（enabled=%s 对端可用=%s）" % (self._enabled, self._remote_ready)
+        elif time.monotonic() - self._last_switch_ts < self.switch_cooldown_sec:
+            blocked = "切换冷却期内（本机刚切换过）"
+        elif time.monotonic() < self._armed_at:
+            blocked = "防抖解锁等待中（刚穿越完）"
+        elif self.lock_mouse_on_drag and event.any_button_down:
+            # 拖拽锁定：按住鼠标键时不允许切屏。
+            # 否则在资源管理器里把窗口往屏幕边上一拖，窗口就被"甩"到对端了；
+            # 反过来，文件跨屏拖拽 netclip 也不支持，锁定可以避免半途中断的错觉。
+            blocked = "拖拽锁定（有鼠标键按着）"
+        else:
+            crossing = self.layout.detect_crossing(prev, cur)
+            if crossing is not None:
+                self.enter_peer(crossing.ratio)
+                return
 
-        # 拖拽锁定：按住鼠标键时不允许切屏。
-        # 否则在资源管理器里把窗口往屏幕边上一拖，窗口就被"甩"到对端了；
-        # 反过来，文件跨屏拖拽 netclip 也不支持，锁定可以避免半途中断的错觉。
-        if self.lock_mouse_on_drag and event.any_button_down:
-            self._why("拖拽锁定（有鼠标键按着）")
-            return
-
-        if not self._virt_have:
-            self._why("虚拟光标未初始化")
-            return
-
-        crossing = self.layout.detect_crossing(prev, cur)
-        if crossing is not None:
-            self.enter_peer(crossing.ratio)
-            return
-        #: 没穿成（冷却期 / 对端不可用 / 拖拽锁 / 根本没到边）：把虚拟光标拉回屏幕内。
-        #: 见 `_pull_virtual_cursor_inside` —— 这是"进去一次就再也进不去"的根因。
+        if blocked:
+            self._why(blocked)
+        #: 没穿成（冷却期 / 对端不可用 / 拖拽锁 / 根本没到边）：把虚拟光标拉回屏幕内，
+        #: 保证下一次仍能满足 `prev < 边界 <= cur`。
         self._pull_virtual_cursor_inside()
+        self._diagnose_edge_block(prev, cur, event, blocked)
+
+    # ------------------------------------------------------------ 边缘诊断
+
+    def _diagnose_edge_block(self, prev, cur, event: H.InputEvent, blocked: str) -> None:
+        """在共享边附近打一条**带全部数字**的 INFO 日志（节流到 5 条/秒）。
+
+        为什么需要它：真机现象"缓慢靠近边缘、或者在边上停一下再往外推，就穿不回
+        主机"——光看现象分不清是哪一环出的问题：
+
+          * 是某道闸门把这一帧吞了（`blocked` 有值）；
+          * 还是增量本来是 0（`增量=(0,0)`，光标被系统钉住、钩子也没给出位移）；
+          * 还是位置落到了**可用区间之外**（`可用区间` 与 `cur` 对不上，
+            `detect_crossing` 会因为算不出 ratio 而拒绝穿越）；
+          * 还是 `prev` 本来就在边界外（`prev` 与 `共享边` 一比就知道）。
+
+        这四种情况要改的地方完全不同，所以一次复现就要能把它们区分开。
+        """
+        now = time.monotonic()
+        if now - self._edge_diag_ts < 0.2:
+            return
+
+        pos = self.layout.peer_position
+        horizontal_axis = L.is_horizontal(pos)
+        delta = event.dx if horizontal_axis else event.dy
+        outward = (pos == L.RIGHT and delta > 0) or (pos == L.LEFT and delta < 0)
+        outward = outward or (pos == L.UP and delta < 0) or (pos == L.DOWN and delta > 0)
+
+        boundary = self.layout.boundary
+        along = cur[0] if horizontal_axis else cur[1]
+        within = 40
+        if pos in (L.RIGHT, L.DOWN):
+            near = along >= boundary - within
+        else:
+            near = along <= boundary + within
+
+        #: 还有一种关键情况：**真实光标已经贴在共享边上**（用户就是在边上推），
+        #: 这时哪怕这一帧算出来的方向不是"朝外"也要记 —— 否则"复现了但日志一条都没有"
+        #: 就无法区分"路由根本没收到事件"和"收到了但方向判反了"。
+        pinned = False
+        try:
+            rx, ry = w.get_cursor_pos()
+            real_along = rx if horizontal_axis else ry
+            pinned = abs(real_along - boundary) <= 3
+        except Exception:  # pragma: no cover - 读不到就算了
+            pass
+
+        if not ((outward and near) or pinned):
+            return
+
+        self._edge_diag_ts = now
+        log.info(
+            "边缘诊断: 闸门=%s 方向=%s prev=(%d,%d) cur=(%d,%d) 增量=(%d,%d) 共享边=%d 可用区间=%s 本机=%s 对端=%s",
+            blocked or "无（这一帧该能穿）",
+            "朝外" if outward else "朝内/抖动",
+            prev[0],
+            prev[1],
+            cur[0],
+            cur[1],
+            event.dx,
+            event.dy,
+            boundary,
+            self.layout._shared_interval(),  # noqa: SLF001 - 诊断就是要看这个区间
+            self.layout.local,
+            self.layout.peer,
+        )
 
     # ------------------------------------------------------------ 光标模型
 
@@ -600,6 +707,8 @@ class InputRouter:
         self._peer_x, self._peer_y = self.layout.global_to_peer_local(self._gx, self._gy)
         #: 刚进入（或被重新定位到）入口边，先认为"还没离开过"
         self._left_entry_edge = False
+        #: 朝外推的累计量同样清零 —— 新的一次进入要重新证明"想回来"
+        self._pegged_outward_px = 0
 
     def _forward_remote_move(self, event: H.InputEvent) -> None:
         """REMOTE 状态下转发一次鼠标移动。
@@ -657,6 +766,17 @@ class InputRouter:
         else:
             self.stats["move_clamped"] += 1
 
+        #: 贴着共享边朝外推的**累计量**（像素）。模型一旦被钳在边上，位置就不再变化
+        #: （`clamped_dx/dy` 恒为 0），只能靠累加**原始位移**来判断用户推了多少。
+        #: 判据见 `_ENTRY_EDGE_SLACK`：只看"深入过对端多少"会在浅入时形成死结。
+        pegged = self._pegged_at_shared_edge(peer_rect, dx, dy)
+        if pegged:
+            self._pegged_outward_px += abs(dx) if L.is_horizontal(self.layout.peer_position) else abs(dy)
+        else:
+            #: 只要离开过那条边（往里挪了），就说明不是"一直在往外推"，计数清零 ——
+            #: 这条同时保证了入口处的手抖不会被累加成"想回来"。
+            self._pegged_outward_px = 0
+
         #: 离开入口边足够远之后，才允许"原路推回去"触发交回控制权
         if not self._left_entry_edge and self._distance_from_shared_edge(peer_rect) > _ENTRY_EDGE_SLACK:
             self._left_entry_edge = True
@@ -667,9 +787,10 @@ class InputRouter:
         #: 判定去识别"用户想原路返回"。真机现象（用户原话）："从机的物理鼠标从顶端
         #: 进入主机没问题，但要回到从机必须绕到主机屏幕的另一头碰一下。"
         #:
-        #: 必须等 `_left_entry_edge` 置上（真的深入过对端）才判定：入口点本来就贴在
-        #: 共享边上，否则刚过去时的一个抖动就会把控制权弹回来。
-        if self._left_entry_edge and self._pegged_at_shared_edge(peer_rect, dx, dy):
+        #: 触发条件（二者其一，理由见 `_ENTRY_EDGE_SLACK` / `_PEG_RETURN_PX`）：
+        #:   * 真的深入过对端（`_left_entry_edge`）；
+        #:   * 或者贴在共享边上朝外累计推够 `_PEG_RETURN_PX` 像素。
+        if pegged and (self._left_entry_edge or self._pegged_outward_px >= _PEG_RETURN_PX):
             self.stats["shared_edge_returned"] += 1
             self.recapture("已沿原路推回共享边")
             return
@@ -1038,6 +1159,40 @@ class InputRouter:
         self.cb.warp_cursor(int(x), int(y))
         self._virt_x, self._virt_y = int(x), int(y)
         self._virt_have = True
+        self._verify_warp_landed(int(x), int(y))
+
+    def _verify_warp_landed(self, want_x: int, want_y: int) -> None:
+        """核对"要求落点"和"真实落点"是否一致，不一致就**明确地报警**。
+
+        这条检查是被真机现象逼出来的：从下方机器的上边缘中间出去，却出现在上方
+        机器的下边缘**右端**。原因是上方那台上报的屏幕尺寸（5120x1440）比它真实的
+        光标空间大 —— 按 5120 宽算出来的落点 x≈2559 超出真实宽度，被 Windows
+        **钳到右边缘**，y 同理被钳到底边。日志里只有一句"光标摆到 (2559,1431)"，
+        看不出它其实没落到那儿，也没人会把两台的屏幕尺寸拿出来对比。
+
+        有了这条检查，"落点被钳位"会自己浮出来，且直接指出该去核对什么。
+        判定用容差而不是精确相等：`SetCursorPos` 在某些缩放/多屏边界上允许 1~2 px
+        的取整偏差。
+        """
+        try:
+            ax, ay = w.get_cursor_pos()
+        except Exception:  # pragma: no cover - 读不到就算了，不能影响输入
+            return
+        if abs(ax - want_x) <= _WARP_LANDING_TOLERANCE and abs(ay - want_y) <= _WARP_LANDING_TOLERANCE:
+            return
+        rect = self.layout.local
+        log.warning(
+            "穿越落点被系统钳住了：要求 (%d,%d)，实际落在 (%d,%d)。"
+            "本机上报给对端的屏幕是 %s（进程视角）—— 如果它和真实光标空间不一致"
+            "（多显示器只算了一块屏、DPI 感知前后取值不同、分辨率识别错误），"
+            "对端按大屏算出来的落点就会全挤到边上。核对两边的启动日志"
+            "「屏幕(进程视角)」那一行，或跑 --check 看几何。",
+            want_x,
+            want_y,
+            ax,
+            ay,
+            rect,
+        )
 
     def note_absolute_position(self, x: int, y: int) -> None:
         """告知"本机光标已经被摆到 (x, y)"，只更新模型，不碰系统光标。

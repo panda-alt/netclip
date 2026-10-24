@@ -20,8 +20,10 @@ from netclip.net.manager import NetManager
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="需要本机屏幕探测")
 
 
-def make_manager(position="right", local_screen=None):
-    cfg = SimpleNamespace(layout=SimpleNamespace(peer_position=position, local_screen=local_screen))
+def make_manager(position="right", local_screen=None, shared_band=None):
+    cfg = SimpleNamespace(
+        layout=SimpleNamespace(peer_position=position, local_screen=local_screen, shared_band=shared_band)
+    )
     return NetManager(cfg)
 
 
@@ -103,3 +105,28 @@ def test_handshake_always_carries_real_screen_size():
     # 显式配置时以示数为准
     configured = make_manager("right", local_screen=Rect(0, 0, 800, 600))
     assert configured._effective_local_screen() == [0, 0, 800, 600]
+
+
+def test_peer_band_arrives_over_the_handshake():
+    """对端共享边的可用区间也必须能收到 —— 它决定"哪一段能进出"。
+
+    收不到就会退回默认的整条边：本机想留死区（例如 `[0.1, 0.9]`）却完全不起作用，
+    而且不报错、没日志，只能靠现象猜。
+    """
+    manager = make_manager()
+    assert manager.state.peer_band is None and not manager.state.ready_band
+
+    manager._channel_up("input", {"channel": "input", "band": [0.0, 0.5]})  # noqa: SLF001
+    assert manager.state.ready_band is True
+    assert manager.state.peer_band == [0.0, 0.5]
+
+    # 对端没配（老版本 / 没写这一项）时不该把 state 弄脏
+    fresh = make_manager()
+    fresh._channel_up("input", {"channel": "input"})  # noqa: SLF001
+    assert fresh.state.peer_band is None and not fresh.state.ready_band
+
+    # 形状不对的载荷要被忽略，而不是塞进一个半截区间
+    bad = make_manager()
+    for payload in ([0.0], [0.0, 0.5, 1.0], "0,1", [None, None]):
+        bad._channel_up("input", {"channel": "input", "band": payload})  # noqa: SLF001
+    assert bad.state.peer_band is None and not bad.state.ready_band

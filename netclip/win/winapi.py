@@ -464,6 +464,43 @@ ole32 = ctypes.WinDLL("ole32", use_last_error=True)
 advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 
 LRESULT = ctypes.c_ssize_t
+
+#: COM 的 `HRESULT`：`S_OK == 0`，失败是负值。
+HRESULT = ctypes.c_long
+
+# --- 问出"剪贴板是哪个进程放的" -----------------------------------------------
+#
+# 真机 A/B 的结论：同一个 `Ole Private Data` 在 WPS 演示和 Word 上要求**相反** ——
+# PPT 要它不在（否则形状退成图片），Word 要它在（否则文字粘不了）。
+# 判据就用**复制来源进程名**：那是直接可观测的，不用猜格式。
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+kernel32.QueryFullProcessImageNameW.argtypes = [
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    wintypes.LPWSTR,
+    ctypes.POINTER(wintypes.DWORD),
+]
+
+# --- 把剪贴板交给 OLE 重新接管 -----------------------------------------------
+#
+# 裸 `SetClipboardData` 写出来的剪贴板**没有 OLE 数据对象的身份**，而 Office/WPS
+# 的粘贴走的是 `OleGetClipboard`。这三步让 OLE 自己接管，并生成属于**本机**的
+# `Ole Private Data`，而不是把源机器的封送引用原样搬过去（那是悬空引用）。
+# 详见 `clipboard.bless_clipboard_with_ole()` 的说明。
+ole32.OleInitialize.restype = HRESULT
+ole32.OleInitialize.argtypes = [ctypes.c_void_p]
+ole32.OleGetClipboard.restype = HRESULT
+ole32.OleGetClipboard.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+ole32.OleSetClipboard.restype = HRESULT
+ole32.OleSetClipboard.argtypes = [ctypes.c_void_p]
+ole32.OleFlushClipboard.restype = HRESULT
+ole32.OleFlushClipboard.argtypes = []
+
 HHOOK = ctypes.c_void_p
 HGLOBAL = ctypes.c_void_p
 HANDLE = ctypes.c_void_p
@@ -791,6 +828,259 @@ def monitor_count() -> int:
     return user32.GetSystemMetrics(SM_CMONITORS)
 
 
+# ------------------------------------------------------------- 逐块显示器枚举
+
+#: `MONITORINFOEXW` 里 `szDevice` 的长度（`CCHDEVICENAME`）
+CCHDEVICENAME = 32
+#: `MONITORINFO.dwFlags`：这块是主显示器
+MONITORINFOF_PRIMARY = 1
+
+
+class MONITORINFOEXW(ctypes.Structure):
+    """`GetMonitorInfoW` 的入参结构（带设备名，用来区分"同一台物理屏被重复枚举"）。"""
+
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+        ("szDevice", wintypes.WCHAR * CCHDEVICENAME),
+    ]
+
+
+#: `EnumDisplayMonitors` 的回调签名
+MONITORENUMPROC = ctypes.WINFUNCTYPE(
+    wintypes.BOOL,
+    wintypes.HMONITOR,
+    wintypes.HDC,
+    ctypes.POINTER(wintypes.RECT),
+    wintypes.LPARAM,
+)
+
+user32.EnumDisplayMonitors.restype = wintypes.BOOL
+user32.EnumDisplayMonitors.argtypes = [
+    wintypes.HDC,
+    ctypes.c_void_p,
+    MONITORENUMPROC,
+    wintypes.LPARAM,
+]
+user32.GetMonitorInfoW.restype = wintypes.BOOL
+user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFOEXW)]
+
+
+def enum_monitors() -> "List[Tuple[int, int, int, int, bool, str]]":
+    """逐块列出显示器：`[(x, y, w, h, 是否主屏, 设备名), ...]`。
+
+    **为什么不能只信 `SM_CXVIRTUALSCREEN`**：真机上出现过"上方只有一块 2560x1440 的屏，
+    却报成 5120x1440"（宽度正好翻倍、高度没错）—— 那是 Windows 里还留着一块**幽灵
+    显示器**（虚拟屏/投影残留/扩展屏的历史配置）。只看虚拟桌面的尺寸，根本看不出
+    它是"两块屏拼起来的"，只会觉得分辨率识别错了。把每一块屏的名字和矩形打出来，
+    "到底几块屏、分别在哪"一眼就能定。
+
+    只取 `rcMonitor`（整块屏的物理矩形，不是工作区）。
+    """
+    out: "List[Tuple[int, int, int, int, bool, str]]" = []
+
+    def _cb(hmon, _hdc, _rect, _data):
+        info = MONITORINFOEXW()
+        info.cbSize = ctypes.sizeof(MONITORINFOEXW)
+        if user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            r = info.rcMonitor
+            out.append(
+                (
+                    int(r.left),
+                    int(r.top),
+                    int(r.right - r.left),
+                    int(r.bottom - r.top),
+                    bool(info.dwFlags & MONITORINFOF_PRIMARY),
+                    info.szDevice,
+                )
+            )
+        return True
+
+    try:
+        user32.EnumDisplayMonitors(None, None, MONITORENUMPROC(_cb), 0)
+    except Exception:  # pragma: no cover - 枚举失败不该影响启动
+        pass
+    return out
+
+
+def describe_monitors() -> str:
+    """一行一块屏，给日志和 `--check` 用。"""
+    monitors = enum_monitors()
+    if not monitors:
+        return "（枚举失败）"
+    parts = []
+    for x, y, w, h, primary, name in monitors:
+        parts.append("%s%dx%d @ (%d,%d)" % ("★" if primary else " ", w, h, x, y))
+    return " | ".join(parts)
+
+
+# ------------------------------------------------------- 显示适配器（查虚拟屏）
+
+#: `EnumDisplayDevicesW` 的 `StateFlags`
+DISPLAY_DEVICE_ATTACHED_TO_DESKTOP = 0x00000001
+DISPLAY_DEVICE_PRIMARY_DEVICE = 0x00000004
+DISPLAY_DEVICE_MIRRORING_DRIVER = 0x00000008
+
+#: `DeviceString` 里出现这些词就认为是**远程/虚拟显示器**。
+#:
+#: 真机案例：上方那台只有一块 2560x1440 的物理屏，却报成 5120x1440 —— 设备管理器里
+#: 同时装着 `GameViewer Virtual Display`、`OrayIddDriver`（向日葵）、
+#: `ToDesk Virtual Display`。这类 IDD（间接显示驱动）会给自己挂一块**活动的**显示器
+#: （常见做法是照主屏分辨率镜像一块），虚拟桌面于是变成两块屏拼起来的宽度。
+#: 对端按这个虚大的宽度算穿越落点，落点就全挤到真实屏的边上 ——
+#: 现象是"从本机中间出去，却出现在对端屏幕的右端"。
+_VIRTUAL_DISPLAY_HINTS = (
+    "virtual",
+    "idd",
+    "indirect",
+    "todesk",
+    "oray",
+    "sunlogin",
+    "gameviewer",
+    "parsec",
+    "spacedesk",
+    "usbmmidd",
+    "vvdisplay",
+)
+
+
+class DISPLAY_DEVICEW(ctypes.Structure):
+    """`EnumDisplayDevicesW` 的输出结构（带人可读的设备名 `DeviceString`）。"""
+
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("DeviceName", wintypes.WCHAR * 32),
+        ("DeviceString", wintypes.WCHAR * 128),
+        ("StateFlags", wintypes.DWORD),
+        ("DeviceID", wintypes.WCHAR * 128),
+        ("DeviceKey", wintypes.WCHAR * 128),
+    ]
+
+
+user32.EnumDisplayDevicesW.restype = wintypes.BOOL
+user32.EnumDisplayDevicesW.argtypes = [
+    wintypes.LPCWSTR,
+    wintypes.DWORD,
+    ctypes.POINTER(DISPLAY_DEVICEW),
+    wintypes.DWORD,
+]
+
+
+def enum_display_devices() -> "List[Tuple[str, str, bool, bool]]":
+    """列出显示适配器：`[(设备名, 人可读名, 是否接到桌面, 是否主屏), ...]`。
+
+    只返回**接到桌面上**（即真的在撑大虚拟桌面）的那些 —— 装着一堆虚拟显示驱动但
+    没启用，是不会有影响的；我们要抓的是"启用着"的那块。
+    """
+    out: "List[Tuple[str, str, bool, bool]]" = []
+    index = 0
+    while True:
+        dev = DISPLAY_DEVICEW()
+        dev.cb = ctypes.sizeof(DISPLAY_DEVICEW)
+        try:
+            ok = user32.EnumDisplayDevicesW(None, index, ctypes.byref(dev), 0)
+        except Exception:  # pragma: no cover - 枚举失败不该影响启动
+            break
+        if not ok:
+            break
+        index += 1
+        attached = bool(dev.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)
+        mirror = bool(dev.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER)
+        if not attached or mirror:
+            continue
+        out.append(
+            (
+                dev.DeviceName,
+                dev.DeviceString,
+                attached,
+                bool(dev.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE),
+            )
+        )
+    return out
+
+
+def looks_like_virtual_display(name: str) -> bool:
+    """设备名像"虚拟/远程显示器"吗。"""
+    low = (name or "").lower()
+    return any(hint in low for hint in _VIRTUAL_DISPLAY_HINTS)
+
+
+def describe_display_devices() -> str:
+    """一行一个活动的显示适配器，虚拟屏带 `[虚拟?]` 标记。"""
+    devices = enum_display_devices()
+    if not devices:
+        return "（枚举失败）"
+    parts = []
+    for device_name, human, _attached, primary in devices:
+        tag = "★" if primary else " "
+        mark = "  ← 虚拟显示器?" if looks_like_virtual_display(human) else ""
+        parts.append("%s%s (%s)%s" % (tag, human, device_name, mark))
+    return " | ".join(parts)
+
+
+def virtual_display_names() -> "List[str]":
+    """活动着的、看着像虚拟显示器的适配器名。空列表 = 没发现。"""
+    return [human for _dn, human, _a, _p in enum_display_devices() if looks_like_virtual_display(human)]
+
+
+def virtual_screen_matches_monitors() -> "Optional[bool]":
+    """虚拟桌面矩形和"逐块屏拼出来的矩形"是否一致。拿不到信息时返回 None。
+
+    不一致就说明 `SM_CXVIRTUALSCREEN` 里含了**实际看不到的**显示区域
+    （幽灵显示器 / 扩展屏残留）—— 这正是"穿越落点被钳到边上"的元凶之一。
+    """
+    monitors = enum_monitors()
+    if not monitors:
+        return None
+    left = min(m[0] for m in monitors)
+    top = min(m[1] for m in monitors)
+    right = max(m[0] + m[2] for m in monitors)
+    bottom = max(m[1] + m[3] for m in monitors)
+    return (left, top, right - left, bottom - top) == get_virtual_screen_rect()
+
+
+# --------------------------------------------------------- 隐藏本进程的控制台
+
+#: `ShowWindow` 的 `nCmdShow` 取值
+SW_HIDE = 0
+
+kernel32.GetConsoleWindow.restype = wintypes.HWND
+kernel32.GetConsoleWindow.argtypes = []
+user32.ShowWindow.restype = wintypes.BOOL
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.IsWindowVisible.restype = wintypes.BOOL
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+
+
+def hide_console_window() -> bool:
+    """把本进程的控制台窗口藏起来。已经藏了 / 本来就没有控制台时返回 False。
+
+    **为什么需要它**：netclip.exe 是**控制台程序**（`--check` / `--dump-formats` /
+    `--selftest` 都要往控制台输出，所以刻意没有 `--noconsole`）。而计划任务
+    **没有**"隐藏窗口"这个选项 —— 「常规」页那个"隐藏"复选框只隐藏**任务本身**。
+    于是"计划任务直指 exe"的结果就是登录时弹出一个黑窗口，而且只要 netclip 还活着
+    它就一直在。
+
+    这就是 `--hidden` 参数做的事：进程**自己**把控制台藏了。启动瞬间可能闪一下
+    （控制台是系统在 `main()` 跑起来**之前**就建好的），好处是简单 —— 计划任务
+    直接指向 exe，任务状态与 netclip 进程一一对应。
+
+    藏掉之后 stdout 仍然有效（写进一个不可见的控制台），所以状态行和日志不受影响。
+    """
+    if sys.platform != "win32":  # pragma: no cover - 仅 Windows
+        return False
+    try:
+        hwnd = kernel32.GetConsoleWindow()
+        if not hwnd:
+            return False
+        user32.ShowWindow(hwnd, SW_HIDE)
+        return user32.IsWindowVisible(hwnd) == 0
+    except Exception:  # pragma: no cover - 隐藏失败绝不能影响启动
+        return False
+
+
 # --------------------------------------------------------------- 权限级别
 
 #: `GetTokenInformation` 的 `TokenElevation` 信息类
@@ -840,6 +1130,111 @@ def is_elevated() -> bool:
         return bool(ok and elevated.value)
     finally:
         kernel32.CloseHandle(token)
+
+
+# --------------------------------------------------- UIAccess / 安全桌面
+
+#: `GetTokenInformation` 的 `TokenUIAccess` 信息类
+TOKEN_UIACCESS = 26
+
+#: `GetUserObjectInformationW` 的 `UOI_NAME`
+UOI_NAME = 2
+
+user32.OpenInputDesktop.restype = wintypes.HANDLE
+user32.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+user32.CloseDesktop.restype = wintypes.BOOL
+user32.CloseDesktop.argtypes = [wintypes.HANDLE]
+user32.GetUserObjectInformationW.restype = wintypes.BOOL
+user32.GetUserObjectInformationW.argtypes = [
+    wintypes.HANDLE,
+    ctypes.c_int,
+    ctypes.c_void_p,
+    wintypes.DWORD,
+    ctypes.POINTER(wintypes.DWORD),
+]
+
+
+def has_uiaccess() -> bool:
+    """本进程是否带 **UIAccess** 标志运行。
+
+    UIAccess 是官方留的一个口子：带这个标志的程序可以**绕过 UIPI**（能操作更高
+    完整性的窗口），也是辅助功能/远程协助类工具唯一被认可的"越过保护界面"的途径。
+    要拿到它，程序必须满足两条硬条件（缺一不可）：
+
+      * exe **有数字签名**（Windows 对申请 UIAccess 的交互式程序**强制**校验签名）；
+      * exe 位于**安全目录**（`%ProgramFiles%`、`%ProgramFiles(x86)%`、
+        `%SystemRoot%\\system32%`），默认策略下不在这些目录就只给普通权限。
+
+    netclip 默认不申请它（要签名，自用工具不划算），所以这里只会返回 False ——
+    写进来是为了"万一你签了名、用 `--uiaccess` 打了包"，日志能立刻告诉你到底生效了没有。
+    """
+    token = wintypes.HANDLE()
+    if not kernel32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(token)):
+        return False
+    try:
+        flag = wintypes.DWORD()
+        returned = wintypes.DWORD()
+        ok = advapi32.GetTokenInformation(
+            token,
+            TOKEN_UIACCESS,
+            ctypes.byref(flag),
+            ctypes.sizeof(flag),
+            ctypes.byref(returned),
+        )
+        return bool(ok and flag.value)
+    finally:
+        kernel32.CloseHandle(token)
+
+
+def active_input_desktop_name() -> str:
+    """当前**接收输入**的那个桌面叫什么。拿不到时返回空串。
+
+    正常情况是 `"Default"`；**UAC 提权提示弹出来的时候会变成 `"Winlogon"`
+    （安全桌面）**。这条信息价值很大：鼠标"卡住"时分不清是钩子出问题还是系统
+    把输入切走了，读一下这个名字就一清二楚。
+
+    安全桌面上，普通桌面安装的低级钩子和 `SendInput` **一律无效 —— 提权也无效**。
+    这是 Windows 的设计（防的就是自动点掉提权提示），不是 netclip 的缺陷。
+    """
+    try:
+        handle = user32.OpenInputDesktop(0, False, 0x0100)  # DESKTOP_READOBJECTS
+    except Exception:  # pragma: no cover
+        return ""
+    if not handle:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(64)
+        needed = wintypes.DWORD()
+        ok = user32.GetUserObjectInformationW(
+            handle, UOI_NAME, buf, ctypes.sizeof(buf), ctypes.byref(needed)
+        )
+        return buf.value if ok else ""
+    finally:
+        user32.CloseDesktop(handle)
+
+
+def uac_prompts_use_secure_desktop() -> "Optional[bool]":
+    """UAC 提权提示是否走**安全桌面**（注册表 `PromptOnSecureDesktop`）。
+
+    `1`（默认）→ 提示在安全桌面上弹，netclip（哪怕提权）点不到它；
+    `0` → 提示就在普通桌面上，提权运行的 netclip 可以正常操作它。
+    读不到（权限/非 Windows）返回 None。
+    """
+    if sys.platform != "win32":  # pragma: no cover - 仅 Windows
+        return None
+    try:
+        import winreg
+    except Exception:  # pragma: no cover
+        return None
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+        ) as key:
+            value, _kind = winreg.QueryValueEx(key, "PromptOnSecureDesktop")
+        return bool(int(value))
+    except Exception:  # pragma: no cover - 键不存在 / 读不到
+        return None
 
 
 # --------------------------------------------------------------- 状态查询

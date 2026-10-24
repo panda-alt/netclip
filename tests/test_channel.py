@@ -48,6 +48,71 @@ def drain(channel):
     return out
 
 
+# ------------------------------------------------------------------ 握手字段
+
+
+def test_handshake_info_carries_screen_and_band():
+    """握手必须捎带上"本机屏幕"和"本机共享边的可用区间"。
+
+    这两样都是对端算穿越落点用的：少了屏幕，对端退回到配置里的兜底值；
+    少了区间，对端以为整条边都能进出（本机配的死区完全不起作用），
+    而且两种情况都**不报错**，只能从现象上猜。
+    """
+    cfg = ChannelConfig(
+        name="input",
+        listen_host="127.0.0.1",
+        listen_port=0,
+        peer_ip="",
+        peer_port=0,
+        device_name="test",
+        psk="test",
+        local_screen=[0, 0, 1920, 1200],
+        shared_band=[0.0, 0.5],
+        peer_position="up",
+    )
+    channel = Channel(cfg, asyncio.new_event_loop(), on_frame=lambda *a: None)
+    info = channel._handshake_info()  # noqa: SLF001
+    assert info["screen"] == [0, 0, 1920, 1200]
+    assert info["band"] == [0.0, 0.5]
+    assert info["peer_position"] == "up"
+
+
+def test_handshake_info_omits_what_is_not_configured():
+    """没配的项**不要发空值** —— 发出去对端会当成"对端就是这么配的"。"""
+    cfg = ChannelConfig(
+        name="input",
+        listen_host="127.0.0.1",
+        listen_port=0,
+        peer_ip="",
+        peer_port=0,
+        device_name="test",
+        psk="test",
+        local_screen=None,
+        shared_band=None,
+        peer_position="",
+    )
+    channel = Channel(cfg, asyncio.new_event_loop(), on_frame=lambda *a: None)
+    assert channel._handshake_info() == {}  # noqa: SLF001
+
+
+def test_handshake_band_is_float_even_when_toml_wrote_ints():
+    """TOML 里写 `[0, 1]` 会解析成 int；发出去必须是 float，两端才对得上。"""
+    cfg = ChannelConfig(
+        name="input",
+        listen_host="127.0.0.1",
+        listen_port=0,
+        peer_ip="",
+        peer_port=0,
+        device_name="test",
+        psk="test",
+        shared_band=[0, 1],
+    )
+    channel = Channel(cfg, asyncio.new_event_loop(), on_frame=lambda *a: None)
+    band = channel._handshake_info()["band"]  # noqa: SLF001
+    assert band == [0.0, 1.0]
+    assert all(isinstance(v, float) for v in band)
+
+
 def test_control_frames_are_marked_undroppable():
     """每一类状态同步帧都必须在 UNDROPPABLE 里。
 

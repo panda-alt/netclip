@@ -80,6 +80,73 @@ def test_token_elevation_info_class_is_a_plain_dword():
     assert ctypes.sizeof(w.wintypes.DWORD) == 4
 
 
+def test_uiaccess_and_desktop_queries_are_sane():
+    """`UIAccess` / 输入桌面 / UAC 安全桌面 三个查询必须返回"像样"的值。
+
+    这三个绑定都很容易写错（信息类编号、缓冲区大小、`argtypes`），而写错的后果
+    是**静默**的：要么恒 False、要么返回空串，日志里那行提示就变成了假信息。
+    所以至少要钉住"形状"：类型对、拿得到名字、名字不是乱码。
+    """
+    assert w.TOKEN_UIACCESS == 26
+    assert isinstance(w.has_uiaccess(), bool)
+
+    desktop = w.active_input_desktop_name()
+    assert isinstance(desktop, str)
+    assert desktop, "在我们自己的会话里应该能读到输入桌面名"
+    assert desktop.isprintable(), "读回来的是乱码说明缓冲区/长度参数写错了（%r）" % desktop
+
+    secure = w.uac_prompts_use_secure_desktop()
+    assert secure is None or isinstance(secure, bool)
+
+
+def test_secure_desktop_transition_is_logged(monkeypatch):
+    """输入被切到安全桌面时必须**只在翻转时**打日志，且说清"提权也没用"。
+
+    安全桌面激活期间钩子和 `SendInput` 一律失效（提权也一样），现象是"鼠标卡住"，
+    而这跟钩子坏了 / 断线 / 几何算错长得一模一样 —— 不在日志里点出来，排查就要从头猜。
+
+    只在翻转时打，是因为看门狗每 0.5 秒跑一轮，每轮都打会把日志刷爆。
+    """
+    from netclip.core import watchdog as wd
+
+    seen = []
+
+    class FakeLog:
+        def warning(self, msg, *a):
+            seen.append(("warn", msg % a if a else msg))
+
+        def info(self, msg, *a):
+            seen.append(("info", msg % a if a else msg))
+
+    current = {"name": "Default"}
+    monkeypatch.setattr(wd, "log", FakeLog())
+    monkeypatch.setattr(w, "active_input_desktop_name", lambda: current["name"])
+
+    dog = wd.Watchdog(
+        is_peer_input_ready=lambda: True,
+        is_remote_mode=lambda: False,
+        recapture=lambda reason: None,
+        release_all=lambda: None,
+        last_recv_age=lambda: 0.0,
+        timeout_sec=5.0,
+    )
+
+    dog.tick()
+    assert not seen, "普通桌面不该打任何东西"
+
+    current["name"] = "Winlogon"  # UAC 提权提示
+    dog.tick()
+    dog.tick()  # 再跑一轮：不能重复打
+    warns = [msg for kind, msg in seen if kind == "warn"]
+    assert len(warns) == 1, "安全桌面只该打一条，实际 %d 条" % len(warns)
+    assert "安全桌面" in warns[0] and "提权也一样" in warns[0]
+    assert dog.stats["secure_desktop_enter"] == 1
+
+    current["name"] = "Default"
+    dog.tick()
+    assert any("恢复" in msg for kind, msg in seen if kind == "info")
+
+
 # ------------------------------------------------------------------ 自检命令行
 
 
@@ -102,29 +169,6 @@ def test_every_subcommand_has_a_handler():
     assert not missing, "这些子命令没有绑定处理函数: %s" % ", ".join(sorted(missing))
 
 
-def _launcher_menu_checks() -> "set[str]":
-    """从 start.ps1 的自检菜单里抠出被引用的子命令名。
-
-    只认 `$map = @{ ... }` 那个块，避免误抓到脚本里别的 `'1' = @(...)` 映射。
-    """
-    text = (ROOT / "start.ps1").read_text(encoding="utf-8")
-    block = re.search(r"\$map\s*=\s*@\{(.*?)\}", text, re.S)
-    assert block, "start.ps1 里找不到自检菜单的 $map 定义"
-    return {name for name in re.findall(r"@\(\s*'([a-z][a-z0-9-]*)'", block.group(1))}
-
-
-def test_launcher_menu_matches_selftest_subcommands():
-    """启动器菜单和真实子命令必须一一对应。
-
-    `inject` / `warpguard` / `loop` 这三个自检被删掉之后，菜单里还留着它们，
-    选了就是 argparse 报错。反过来新加的自检没人挂到菜单上也一样是白写。
-    """
-    menu = _launcher_menu_checks()
-    real = set(_subcommands())
-    assert menu - real == set(), "启动器菜单里的自检项在 selftest 里不存在: %s" % sorted(menu - real)
-    assert real - menu == set(), "selftest 的这些子命令没挂到启动器菜单上: %s" % sorted(real - menu)
-
-
 def _documented_subcommands(path) -> "dict[str, int]":
     """把文档里提到的 `netclip.selftest <子命令>` 抠出来，返回 {名字: 行号}。"""
     text = path.read_text(encoding="utf-8")
@@ -143,7 +187,7 @@ def test_docs_only_advertise_real_subcommands():
     """
     real = set(_subcommands())
     problems = []
-    for name in ("README.md", "config.example.toml"):
+    for name in ("README.md", "doc/readme_advance.md", "config.example.toml"):
         for sub, line in sorted(_documented_subcommands(ROOT / name).items(), key=lambda kv: kv[1]):
             if sub not in real:
                 problems.append("%s:%d 提到了不存在的子命令 %r" % (name, line, sub))
@@ -158,7 +202,7 @@ def test_docs_do_not_mention_the_removed_debug_modules():
     """
     banned = ("netclip.debug.", "debug.chain_lines", "debug.mouse", "trace-compare", "mouse-trace")
     problems = []
-    for name in ("README.md", "config.example.toml"):
+    for name in ("README.md", "doc/readme_advance.md", "config.example.toml"):
         text = (ROOT / name).read_text(encoding="utf-8")
         for needle in banned:
             if needle in text:
@@ -170,126 +214,68 @@ def test_docs_do_not_mention_the_removed_debug_modules():
 # ------------------------------------------------------------------ 启动器可执行性
 
 
-def _run_launcher_expression(expression: str) -> str:
-    """把 start.ps1 里的**函数定义**抽出来，在子进程里真正执行一次。
+def test_shipped_powershell_scripts_parse_cleanly():
+    """仓库里自带的每个 .ps1 都必须能被 PowerShell 官方解析器**无错**解析。
 
-    只取函数定义，不执行脚本末尾的菜单，所以不会有副作用。
+    这些脚本用户要**右键运行**，语法坏了就是当场白屏、没有任何提示。
+    用官方 Parser 而不是自己数括号：字符串没闭合、管道用错位置这类问题，
+    它能直接把行号报出来。
     """
-    script = "\n".join(
-        [
-            "$path = '" + str(ROOT / "start.ps1").replace("'", "''") + "'",
-            #: **必须开 StrictMode**：start.ps1 自己就开了，而不开的话有一类 bug
-            #: 根本复现不出来 —— 比如函数返回集合时 PowerShell 会把单元素数组
-            #: **展开**，调用方拿到的是对象，`$x.Count` 在宽松模式下静默返回 $null，
-            #: 在 StrictMode 下才会抛错。真机上就是这么炸的。
-            "Set-StrictMode -Version Latest",
-            "$errs = $null; $tokens = $null",
+    scripts = sorted(ROOT.glob("*.ps1"))
+    assert scripts, "仓库里找不到任何 .ps1"
+    for path in scripts:
+        script = (
+            "$errs = $null; $tokens = $null\n"
             "$ast = [System.Management.Automation.Language.Parser]::ParseFile("
-            "$path, [ref]$tokens, [ref]$errs)",
-            "if ($errs.Count) { Write-Error 'start.ps1 解析失败'; exit 2 }",
-            "$defs = $ast.FindAll({ param($n) $n -is "
-            "[System.Management.Automation.Language.FunctionDefinitionAst] }, $true)",
-            '$src = ($defs | ForEach-Object { $_.Extent.Text }) -join "`n"',
-            '$src += "`n" + \'' + expression.replace("'", "''") + "'",
-            "Invoke-Expression $src",
-        ]
-    )
-    proc = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
-        capture_output=True,
-        #: 必须显式指定 UTF-8：脚本自己会把 `[Console]::OutputEncoding` 设成 UTF-8，
-        #: 而 `text=True` 默认按**系统区域编码**（中文机器上是 GBK）解码，
-        #: 遇到中文输出会在读取线程里抛 UnicodeDecodeError，断言失败时就看不到
-        #: 真正的报错内容了。
-        encoding="utf-8",
-        errors="replace",
-        timeout=180,
-    )
-    assert proc.returncode == 0, "启动器函数执行失败：\n%s\n%s" % (proc.stdout, proc.stderr)
-    return proc.stdout
+            "'" + str(path).replace("'", "''") + "', [ref]$tokens, [ref]$errs)\n"
+            "if ($errs.Count) { $errs | ForEach-Object { Write-Output $_.Message }; exit 2 }\n"
+            "exit 0"
+        )
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+        )
+        assert proc.returncode == 0, "%s 解析失败:\n%s\n%s" % (path.name, proc.stdout, proc.stderr)
 
 
-def test_launcher_functions_actually_run():
-    """启动器函数必须能**真正执行**，不能只保证"语法看得懂"。
+def test_cmd_launchers_are_ascii_only():
+    """`.bat` 必须**纯 ASCII**，而且不能带 BOM。
 
-    真机故障：`[ordered]@{}`（OrderedDictionary）用 `$d[$k] = $v` 给**不存在的键**
-    赋值 —— 这在 PowerShell 里**语法完全正确**，要跑到那一行才抛
-    `ArgumentOutOfRangeException`（参数名 index），于是启动器一选"停止/重启"
-    就整个崩掉，报错还只有一行看不懂的 index。
-
-    语法解析器看不见这类问题，只有真跑一遍才行。这也是为什么这个用例存在。
-    """
-    out = _run_launcher_expression(
-        "(Get-NetclipProcesses | Measure-Object).Count; 'elevated=' + (Test-Elevated)"
-    )
-    lines = [line.strip() for line in out.splitlines() if line.strip()]
-    assert lines and lines[0].isdigit(), "Get-NetclipProcesses 没有返回数量: %r" % out
-    assert any(line.startswith("elevated=") for line in lines), out
-
-
-def test_launcher_process_list_is_always_an_array():
-    """`Get-NetclipProcesses` 返回的必须**始终是数组**，哪怕只有 0 或 1 个进程。
-
-    PowerShell 的 `return` 会把集合**展开**：只有一个元素时调用方拿到的是单个
-    对象，而脚本开头的 `Set-StrictMode -Version Latest` 会让 `$procs.Count`
-    直接抛 "The property 'Count' cannot be found on this object"。
-    真机上就是这么炸的 —— 而且只在**恰好一个**实例在跑时出现，一停就复现不了。
-
-    `_run_launcher_expression` 里也开了 StrictMode，否则这条路径测不出来。
-    """
-    out = _run_launcher_expression(
-        "'count=' + @(Get-NetclipProcesses).Count; "
-        "'index0=' + @(Get-NetclipProcesses)[0].Id"
-    )
-    lines = [line.strip() for line in out.splitlines() if line.strip()]
-    assert any(line.startswith("count=") for line in lines), out
-
-
-def _braced_block(text: str, start: int) -> str:
-    """从 `start`（指向 `{` 之前）开始，按大括号配平截出一整块。"""
-    depth = 0
-    for index in range(start, len(text)):
-        if text[index] == "{":
-            depth += 1
-        elif text[index] == "}":
-            depth -= 1
-            if depth == 0:
-                return text[start : index + 1]
-    raise AssertionError("大括号不配平，截不出完整的块")
-
-
-def test_cmd_and_vbs_launchers_are_ascii_only():
-    """`.bat` 和 `.vbs` 必须**纯 ASCII**，而且不能带 BOM。
-
-    这两类文件没有"带 BOM 的 UTF-8"这种约定可用：
-
-      * `cmd.exe` 按**系统 ANSI 代码页**（中文机器上是 GBK）逐字节读 `.bat`，
-        乱码字节里可能含有被当成**命令分隔符**的字符，于是注释的碎片会被当命令执行；
-      * `wscript.exe` 按同样的代码页读没有 BOM 的 `.vbs`，乱码直接变成语法错误。
-
-    所以这两个后缀里的中文一律挪到 `.ps1`（它带 UTF-8 BOM，PowerShell 认得）。
+    `cmd.exe` 按**系统 ANSI 代码页**（中文机器上是 GBK）逐字节读 `.bat`，
+    乱码字节里可能含有被当成**命令分隔符**的字符，于是注释的碎片会被当命令执行。
+    所以 `.bat` 里的中文一律挪到 `.ps1`（它带 UTF-8 BOM，PowerShell 认得）。
     """
     problems = []
-    for pattern in ("*.bat", "*.vbs"):
-        for path in sorted(ROOT.glob(pattern)):
-            raw = path.read_bytes()
-            if raw.startswith(b"\xef\xbb\xbf"):
-                problems.append("%s 带了 UTF-8 BOM" % path.name)
-            non_ascii = sum(1 for byte in raw if byte > 0x7F)
-            if non_ascii:
-                problems.append("%s 有 %d 个非 ASCII 字节" % (path.name, non_ascii))
+    for path in sorted(ROOT.glob("*.bat")):
+        raw = path.read_bytes()
+        if raw.startswith(b"\xef\xbb\xbf"):
+            problems.append("%s 带了 UTF-8 BOM" % path.name)
+        non_ascii = sum(1 for byte in raw if byte > 0x7F)
+        if non_ascii:
+            problems.append("%s 有 %d 个非 ASCII 字节" % (path.name, non_ascii))
     assert not problems, "; ".join(problems)
 
 
-def test_windowless_launcher_calls_run_mode():
-    """`netclip_task.vbs` 必须是非交互启动（`-Run`）。
+def test_hidden_flag_is_listed_and_hides_early():
+    """`--hidden` 必须能被 argparse 认出来，且**在重导入之前**就藏好控制台。
 
-    否则隐藏窗口下的 `Read-Host` 会让计划任务**永远挂住** ——
-    任务列表里显示"正在运行"，但 netclip 根本没起来，也没有任何报错。
+    隐藏必须发生在模块导入期：控制台窗口是系统在 `main()` 之前建好的，等到
+    `parse_args()` 之后再 `ShowWindow(SW_HIDE)`，用户看到黑窗口闪的时间会明显变长。
+    这里用静态检查盯住"顺序"，因为顺序错了功能照样能用、只是会闪。
     """
-    text = (ROOT / "netclip_task.vbs").read_text(encoding="ascii")
-    assert "start.ps1" in text and "-Run" in text, "没有调用 start.ps1 -Run"
-    assert "wscript.exe" in text, "注释里没写清楚计划任务该用 wscript.exe 启动它"
+    from netclip.__main__ import build_parser  # noqa: PLC0415 - 延迟导入
+
+    parser = build_parser()
+    stored = {opt for action in parser._actions for opt in action.option_strings}  # noqa: SLF001
+    assert "--hidden" in stored, "--hidden 没进 argparse（--help 里看不到）"
+
+    src = (ROOT / "netclip" / "__main__.py").read_text(encoding="utf-8")
+    call_at = src.index("_HIDDEN_NOTE = ")
+    heavy_at = src.index("from .config import Config")
+    assert call_at < heavy_at, "隐藏控制台被放到了重量级导入之后，会多闪一下"
 
 
 def test_cleanup_script_removes_a_staging_tree():
@@ -324,40 +310,6 @@ def test_cleanup_script_removes_a_staging_tree():
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert not staging.exists(), "暂存目录没被清掉"
-
-
-# ------------------------------------------------------------------ 脚本编码
-
-
-def test_run_mode_asks_nothing():
-    """`-Run` 模式下不允许出现任何 Read-Host。
-
-    计划任务里的窗口是隐藏的，`Read-Host` 会**永远等下去**：任务列表里显示"正在运行"，
-    但 netclip 根本没起来，而且没有任何报错。所以这个模式下的分支必须全部
-    走"失败就退出"，不能问。
-    """
-    text = (ROOT / "start.ps1").read_text(encoding="utf-8-sig")
-
-    blocks = []
-    position = 0
-    while True:
-        found = text.find("if ($Run) {", position)
-        if found < 0:
-            break
-        blocks.append(_braced_block(text, found))
-        position = found + 1
-
-    assert blocks, "start.ps1 里找不到 if ($Run) 分支"
-    for block in blocks:
-        #: 只剥掉**整行注释**再检查。注释里出现 "Read-Host" 是正常的
-        #: （那正是在解释"为什么这里不能 Read-Host"），不能因此误报。
-        code = "\n".join(
-            line for line in block.splitlines() if not line.lstrip().startswith("#")
-        )
-        assert "Read-Host" not in code, "-Run 分支里有 Read-Host，隐藏窗口下会挂死"
-    assert any(
-        "Start-NetclipBackground" in block and "-NoPrompt" in block for block in blocks
-    ), "-Run 分支没有真正启动 netclip，或者忘了把 -NoPrompt 传下去"
 
 
 # ------------------------------------------------------------------ 脚本编码

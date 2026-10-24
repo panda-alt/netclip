@@ -105,14 +105,75 @@ def test_armed_flag_blocks_crossing():
 
 
 def test_crossing_only_inside_the_shared_interval():
-    """两边屏幕沿共享边的尺寸不同时，只有重叠的那一段能穿过去。
-
-    本机 1920 高、对端 1080 高、居中对齐 -> 对端占据本机 y 的 [420, 1500)，
-    与本机 [0, 1080) 的交集是 [420, 1080)。所以在 y=100 处推出去不该穿越。
-    """
+    """默认（区间 `[0,1]`）时**整条边都能穿**：尺寸不同就按比例缩放，没有死区。"""
     layout = make(RIGHT, local=(0, 0, 1920, 1080), peer=(0, 0, 1920, 800))
-    assert layout.detect_crossing((1918, 100), (1921, 100)) is None, "在共享区间之外不该穿越"
-    assert layout.detect_crossing((1918, 700), (1921, 700)) is not None
+    for y in (0, 100, 500, 1079):
+        assert layout.detect_crossing((1918, y), (1921, y)) is not None, "整条边都该能穿（y=%d）" % y
+
+
+def test_narrow_band_creates_dead_zones():
+    """把区间收窄就出现死区 —— 只有落在区间里的位置才能穿出去。
+
+    本机 1920x1000（对端在右侧，所以区间沿 y）、`shared_band = [0.1, 0.9]`
+    -> 可用区间 y ∈ [100, 900)。
+    """
+    layout = ScreenLayout(
+        Rect(0, 0, 1920, 1000),
+        Rect(0, 0, 1920, 1000),
+        RIGHT,
+        shared_band=[0.1, 0.9],
+    )
+    assert layout.detect_crossing((1918, 50), (1921, 50)) is None, "区间之前是死区"
+    assert layout.detect_crossing((1918, 500), (1921, 500)) is not None
+    assert layout.detect_crossing((1918, 950), (1921, 950)) is None, "区间之后是死区"
+
+
+def test_bands_map_proportionally_on_both_sides():
+    """两边的区间**按比例对应**：本机那段 30% 处 -> 对端那段 30% 处。
+
+    这台 2560x1440 在下、对端 1920x1200 在上，两边都写 `[0,1]`：
+    本机 x=256（10%）应该落到对端 x=191 附近（10%），而不是被居中留出死区。
+    """
+    layout = ScreenLayout(
+        Rect(0, 0, 2560, 1440),
+        Rect(0, 0, 1920, 1200),
+        UP,
+        shared_band=[0.0, 1.0],
+        peer_band=[0.0, 1.0],
+    )
+    for x, expect in ((0, 0), (256, 192), (1280, 960), (2559, 1919)):
+        ratio = layout._branch_ratio_x(x)  # noqa: SLF001 - 这正是要测的映射
+        assert ratio is not None, "x=%d 应该可以穿越" % x
+        px, _py = layout.peer_entry_point(ratio, DOWN)
+        assert abs(px - expect) <= 2, "x=%d 该落到对端 %d，实际 %d" % (x, expect, px)
+
+
+def test_only_left_half_band():
+    """两边都写 `[0, 0.5]` = 只有左半边能进出，而且两边位置对齐。"""
+    layout = ScreenLayout(
+        Rect(0, 0, 2560, 1440),
+        Rect(0, 0, 1920, 1200),
+        UP,
+        shared_band=[0.0, 0.5],
+        peer_band=[0.0, 0.5],
+    )
+    assert layout.detect_crossing((1279, 1438), (1280, 1441)) is None, "右半边是死区"
+    ratio = layout._branch_ratio_x(255)  # noqa: SLF001
+    assert ratio is not None
+    px, _py = layout.peer_entry_point(ratio, DOWN)
+    assert abs(px - 191) <= 2, "本机 255（左半边 20%）该落到对端 192 附近，实际 %d" % px
+
+
+def test_band_is_validated():
+    """非法区间必须当场报错，而不是悄悄算出一个诡异的几何。"""
+    from netclip.layout import MIN_BAND_SPAN, normalize_band
+
+    assert normalize_band(None) == (0.0, 1.0), "没配 = 整条边"
+    assert normalize_band([0.1, 0.9]) == (0.1, 0.9)
+    for bad in ([0.9, 0.1], [-0.1, 0.5], [0.0, 1.1], [0.0, 0.0], [0.4, 0.5], [1], "x"):
+        with pytest.raises(ValueError):
+            normalize_band(bad)
+    assert normalize_band([0.0, MIN_BAND_SPAN]) == (0.0, MIN_BAND_SPAN), "正好 0.2 是合法的"
 
 
 # --------------------------------------------------------------------- 入口点

@@ -13,10 +13,10 @@ import socket
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from ._compat import load_toml
-from .layout import DOWN, LEFT, RIGHT, UP, Rect
+from .layout import DOWN, LEFT, RIGHT, UP, Rect, normalize_band
 
 VALID_POSITIONS = (RIGHT, LEFT, UP, DOWN)
 
@@ -84,6 +84,38 @@ def _as_float(value: Any, path: str) -> float:
     return float(value)
 
 
+def _as_exclude_rules(value: Any) -> List[Dict[str, Any]]:
+    """解析 `clipboard.formats.exclude_by_process`。
+
+    每项必须是 `{ process = "xxx.exe", exclude = ["正则", ...] }`。
+    进程名做小写归一；`exclude` 里的正则**当场编译一次**，非法就报错（别等到采集时才炸）。
+    """
+    if value in (None, ""):
+        return []
+    if not isinstance(value, list):
+        raise ConfigError("clipboard.formats.exclude_by_process 必须是数组，得到 %r" % (value,))
+    rules: List[Dict[str, Any]] = []
+    for index, item in enumerate(value):
+        where = "clipboard.formats.exclude_by_process[%d]" % index
+        if not isinstance(item, dict):
+            raise ConfigError("%s 必须是表 { process = ..., exclude = [...] }，得到 %r" % (where, item))
+        process = item.get("process")
+        if not isinstance(process, str) or not process.strip():
+            raise ConfigError("%s.process 必须是非空字符串" % where)
+        patterns = item.get("exclude", [])
+        if not isinstance(patterns, list) or any(not isinstance(p, str) for p in patterns):
+            raise ConfigError("%s.exclude 必须是字符串数组" % where)
+        for pattern in patterns:
+            try:
+                import re
+
+                re.compile(pattern)
+            except re.error as exc:
+                raise ConfigError("%s.exclude 里的正则非法 %r: %s" % (where, pattern, exc)) from None
+        rules.append({"process": process.strip().lower(), "exclude": list(patterns)})
+    return rules
+
+
 def _as_bool(value: Any, path: str) -> bool:
     if not isinstance(value, bool):
         raise ConfigError("%s 必须是 true/false，得到 %r" % (path, value))
@@ -109,6 +141,25 @@ def _as_int_quad(value: Any, path: str) -> Rect:
     if nums[2] <= 0 or nums[3] <= 0:
         raise ConfigError("%s 的宽高必须为正，得到 %r" % (path, value))
     return Rect(nums[0], nums[1], nums[2], nums[3])
+
+
+def _as_ratio_pair(value: Any, path: str) -> "Tuple[float, float]":
+    """`layout.shared_band`：两个比例 `[lo, hi]`，且跨度不能小于 0.2。
+
+    规则本身在 `layout.normalize_band` 里（单测要能直接测那条纯逻辑），
+    这里只负责把配置错误翻译成带字段路径的 `ConfigError`。
+    """
+    if not isinstance(value, list) or len(value) != 2:
+        raise ConfigError("%s 必须是 [下限, 上限] 两个数（比例，0~1），得到 %r" % (path, value))
+    pair = []
+    for idx, item in enumerate(value):
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise ConfigError("%s[%d] 必须是数字，得到 %r" % (path, idx, item))
+        pair.append(float(item))
+    try:
+        return normalize_band(pair)
+    except ValueError as exc:
+        raise ConfigError("%s %s" % (path, exc))
 
 
 def _one_of(value: str, options: "tuple[str, ...]", path: str) -> str:
@@ -178,6 +229,14 @@ class LayoutConfig:
     switch_cooldown_ms: int = 500
     #: 两边屏幕沿共享边尺寸不同时的对齐方式: center / start / end
     alignment: str = "center"
+    #: **本机共享边上允许"鼠标进出"的区间**，用比例表示（`0.0` = 边的起点，`1.0` = 终点）。
+    #:
+    #: 两端的区间**按比例一一对应**：本机那段的 30% 处 ↔ 对端那段的 30% 处。
+    #: 所以 `[0.0, 1.0]`（默认）就是"整条边对整条边" —— 本机 0 对应对端 0、
+    #: 本机末端对应对端末端，**没有死区**（两边尺寸不同时按比例缩放）。
+    #: 想让两端留死区就收窄它，例如 `[0.1, 0.9]`（各留 10%）。
+    #: 约束：`0 <= lo < hi <= 1`，且跨度不小于 0.2。
+    shared_band: Optional[Tuple[float, float]] = None
     #: 拖拽时锁定鼠标（阻止把窗口拖到另一半屏幕时被"拽"走）
     lock_mouse_on_drag: bool = True
 
@@ -249,12 +308,47 @@ def default_receive_dir() -> str:
 @dataclass
 class ClipboardFormatsConfig:
     forward_all: bool = True
-    exclude: List[str] = field(
-        default_factory=lambda: [r"^DataObject$", r"^Ole Private Data$", r"^Link Source.*"]
-    )
+    #: 暂时**一条都不排除** —— 这是"能粘、但退成图片"那一组实测状态。
+    #:
+    #: 真机 A/B 记录（同一个剪贴板，两台各跑一次 `tools/clip_probe.py`）：
+    #:
+    #:   | 排除 | 接收端 | 结果 |
+    #:   |---|---|---|
+    #:   | DataObject + Ole Private Data + Link Source* | 13 种 | 菜单灰，完全粘不了 |
+    #:   | 一条不排 | 18 种 | 能粘，但退成图片 |
+    #:   | DataObject + Ole Private Data | 16 种 | 能粘，可编辑（**UU远程 的行为**）|
+    #:
+    #: **但这三组之间不止一个变量不同**：UU远程 除了不转发 `Ole Private Data`，
+    #: 也**不改 HTML**（两边 HTML 逐字节一致），而我们会把 `file:///` 图片内联成
+    #: data URI。所以"到底是哪一个导致的退成图片"还没定论，正在**逐个隔离**：
+    #: 先只关 `inline_html_refs`，其余保持不动。
+    #:
+    #: `Link Source` 系列现在能确定**不能排除** —— 第一组里它被排掉，结果是菜单灰。
+    exclude: List[str] = field(default_factory=list)
+    #: **按"复制来源进程"切换丢弃列表。**
+    #:
+    #: 为什么需要它：同一个 `Ole Private Data` 在不同程序上要求**相反** ——
+    #: WPS 演示（`wpp.exe`）要它不在（否则形状/文本框退成图片），
+    #: Word（`winword.exe`）要它在（否则文字粘不了）。8 种组合的真机枚举证明
+    #: **没有任何一组静态 `exclude` 能两边都满足**。
+    #:
+    #: 判据用**进程名**（剪贴板所有者），因为那是直接可观测的，不用猜格式。
+    #: 每项形如 `{ process = "wpp.exe", exclude = ["^Ole Private Data$"] }`；
+    #: 匹配不到就用上面的 `exclude`。进程名按小写、精确匹配文件名。
+    exclude_by_process: List[Dict[str, Any]] = field(default_factory=list)
     per_format_max_mb: int = 100
     compress: bool = True
     inline_html_refs: bool = True
+    #: 写完对端剪贴板后，让 **OLE 正式接管**（`OleGetClipboard` -> `OleSetClipboard`
+    #: -> `OleFlushClipboard`），由 OLE 生成属于**本机**的数据对象身份。
+    #:
+    #: 背景：裸 `SetClipboardData` 写出来的剪贴板没有 OLE 数据对象的身份，而
+    #: Office/WPS 的粘贴走 `OleGetClipboard`。对照组 UU远程 送过来的同一份内容
+    #: 对端粘出来是**可编辑对象**，它的剪贴板**有所有者窗口**。
+    #:
+    #: **默认关**：本机实测里这一步会把剪贴板清空（`CLIPBRD_E_CANT_CLOSE`）。
+    #: 接管后有"格式有没有变少"的自检和回滚，但在真机上证明有用之前不开。
+    ole_finish: bool = False
     allow_private: List[str] = field(default_factory=list)
     #: 还原时写回剪贴板的格式顺序（先匹配到的先写），未列出的按原始顺序追加
     paste_priority: List[str] = field(
@@ -517,6 +611,9 @@ def _parse_layout(raw: Dict[str, Any]) -> LayoutConfig:
         ("center", "start", "end"),
         "layout.alignment",
     )
+    band = _get(raw, "shared_band", "layout.shared_band", None)
+    if band is not None:
+        cfg.shared_band = _as_ratio_pair(band, "layout.shared_band")
     cfg.lock_mouse_on_drag = _as_bool(
         _get(raw, "lock_mouse_on_drag", "layout.lock_mouse_on_drag", cfg.lock_mouse_on_drag),
         "layout.lock_mouse_on_drag",
@@ -602,6 +699,18 @@ def _parse_clipboard_formats(raw: Dict[str, Any]) -> ClipboardFormatsConfig:
     cfg.inline_html_refs = _as_bool(
         _get(raw, "inline_html_refs", "clipboard.formats.inline_html_refs", cfg.inline_html_refs),
         "clipboard.formats.inline_html_refs",
+    )
+    cfg.ole_finish = _as_bool(
+        _get(raw, "ole_finish", "clipboard.formats.ole_finish", cfg.ole_finish),
+        "clipboard.formats.ole_finish",
+    )
+    cfg.exclude_by_process = _as_exclude_rules(
+        _get(
+            raw,
+            "exclude_by_process",
+            "clipboard.formats.exclude_by_process",
+            cfg.exclude_by_process,
+        )
     )
     cfg.allow_private = _as_str_list(
         _get(raw, "allow_private", "clipboard.formats.allow_private", cfg.allow_private), "clipboard.formats.allow_private"

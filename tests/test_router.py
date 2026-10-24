@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import sys
+import time
 
 import pytest
 
@@ -69,10 +70,14 @@ def make_router(
     local=(0, 0, 1920, 1080),
     peer=(0, 0, 1920, 1080),
     position="right",
+    shared_band=None,
+    peer_band=None,
     **kwargs,
 ):
     rec = Recorder()
-    layout = ScreenLayout(Rect(*local), Rect(*peer), position)
+    layout = ScreenLayout(
+        Rect(*local), Rect(*peer), position, shared_band=shared_band, peer_band=peer_band
+    )
     params = dict(
         share_mouse=True,
         share_keyboard=True,
@@ -215,7 +220,48 @@ def test_drag_lock_prevents_switching():
     assert router.mode is Mode.LOCAL
 
 
-def test_switch_cooldown_blocks_rapid_reswitch():
+def test_blocked_frame_at_the_edge_does_not_wedge_the_cursor():
+    """**回归测试**：在边上被闸门吞掉一帧之后，仍然必须能穿过去。
+
+    真机现象（用户原话）："从机的鼠标缓慢靠近边缘，或者先在边缘停一会儿、
+    再继续往屏幕外侧移动，就穿不回主机了。"
+
+    机理：`_handle_move` 里先按增量推进虚拟光标，再判断穿越。早期版本在闸门
+    （冷却期 / 防抖锁 / 对端不可用 / 拖拽锁）处**直接 return**，没有把虚拟光标
+    拉回屏幕内 —— 于是那一帧把它留在了边界**外面**。而 `detect_crossing` 的判据是
+    `prev < 边界 <= cur`，`prev` 一旦跑到外面，之后每一帧都差着这一帧，
+    **永远**不成立，只有把光标退回屏幕内重来才行。
+    """
+    router, _rec = make_router(position="up", local=(0, 0, 1920, 1200), peer=(0, 0, 2560, 1440))
+
+    #: 推开一帧，正好把虚拟光标推到边界外面，但此刻防抖锁还没解 —— 这一帧会被吞掉
+    router._armed_at = time.monotonic() + 10.0  # noqa: SLF001
+    place_virtual(router, 960, 1)
+    router._handle_move(move_event(960, -3, 0, -4))  # noqa: SLF001
+    assert router.mode is Mode.LOCAL, "闸门关着的时候不该穿过去"
+    assert router._virt_y >= 0, "被闸门吞掉的那一帧也必须把虚拟光标收回屏幕内"  # noqa: SLF001
+
+    #: 闸门放开，同样幅度的一推必须生效
+    router._armed_at = 0.0  # noqa: SLF001
+    router._handle_move(move_event(960, -7, 0, -4))  # noqa: SLF001
+    assert router.mode is Mode.REMOTE, "闸门放开后必须能穿过去（不能被上一帧卡死）"
+
+
+def test_an_event_swallowed_while_paused_still_leaves_the_cursor_usable():
+    """对端不可用（暂停中）时被吞掉的越界帧，同样不能让虚拟光标卡在外面。"""
+    router, _rec = make_router(position="up", local=(0, 0, 1920, 1200), peer=(0, 0, 2560, 1440))
+
+    router.set_peer_ready(False)
+    place_virtual(router, 960, 1)
+    router._handle_move(move_event(960, -3, 0, -4))  # noqa: SLF001
+    assert router._virt_y >= 0  # noqa: SLF001
+
+    router.set_peer_ready(True)
+    router._handle_move(move_event(960, -7, 0, -4))  # noqa: SLF001
+    assert router.mode is Mode.REMOTE
+
+
+
     router, _rec = make_router(switch_cooldown_ms=5000)
     push_to_edge(router, 500)
     assert router.mode is Mode.REMOTE
@@ -233,14 +279,31 @@ def test_arm_delay_blocks_immediate_recross():
 
 
 def test_branch_interval_blocks_crossing_outside_overlap():
-    """本机比对端高时，居中对齐之外的高度不能穿过去。"""
+    """把共享边的可用区间收窄之后，区间之外的高度不能穿过去。
+
+    默认（`shared_band` 没配 = `[0,1]`）是整条边都能穿；这里显式写 `[0.1,0.9]`，
+    本机 1440 高 -> 可用区间 y ∈ [144, 1296)：
+    y=100 在区间之前（死区），y=700 在区间内。
+    """
+    router, _rec = make_router(local=(0, 0, 1920, 1440), peer=(0, 0, 1920, 1080), shared_band=(0.1, 0.9))
+
+    push_to_edge(router, 100)  # 低于区间下界 144
+    assert router.mode is Mode.LOCAL, "不在可用区间内不应触发穿越"
+
+    push_to_edge(router, 700)  # 落在区间内
+    assert router.mode is Mode.REMOTE
+
+
+def test_default_band_lets_the_whole_edge_cross():
+    """默认区间是整条边：两边尺寸不同时按比例缩放，**没有任何死区**。"""
     router, _rec = make_router(local=(0, 0, 1920, 1440), peer=(0, 0, 1920, 1080))
 
-    push_to_edge(router, 100)  # 本机 y=100 低于对端叠加上边界（180）
-    assert router.mode is Mode.LOCAL, "不在重叠区间内不应触发穿越"
-
-    push_to_edge(router, 700)  # 落在重叠区间（180..1260）内
-    assert router.mode is Mode.REMOTE
+    for y in (0, 100, 700, 1439):
+        router.recapture("测试")
+        router._armed_at = 0.0  # noqa: SLF001 - 清掉防抖锁，专测几何
+        router._last_switch_ts = 0.0  # noqa: SLF001
+        push_to_edge(router, y)
+        assert router.mode is Mode.REMOTE, "y=%d 也该能穿过去（无死区）" % y
 
 
 def test_peer_cursor_is_clamped_to_peer_screen():
@@ -277,21 +340,26 @@ def test_peer_cursor_is_clamped_to_peer_screen():
 def test_peer_cursor_clamps_in_all_directions():
     """四个方向都要钳位。
 
-    用一块**不高**但很宽的对端屏幕：先把 y 顶到边上（x 还远没到边界，
-    所以不会触发交接），再验证 x 方向也钳得住。
+    用一块**不高**但很宽的对端屏幕：先把 y 顶到边上、x 往**远离共享边**的方向推
+    （所以不会走"原路推回"那条交回路径），验证两个方向都钳得住。
+
+    注意这里刻意不去顶"朝向本机的边"（对端在右边时是它的左边界）——顶那条边
+    属于"原路推回"的正常用法，会交回控制权（见
+    `test_pushing_back_to_the_shared_edge_returns_control` 和
+    `test_shallow_entry_can_still_return`），那是另一件事。
     """
     router, _rec = make_router(local=(0, 0, 1280, 800), peer=(0, 0, 100000, 800))
     peer_rect = router.layout.peer_rect_global()
     assert peer_rect.y == 0
 
-    # 往左上推：两个方向都应该钳住
+    # 一直往上推（x 不动、y 顶到上边）：y 必须被钳住，且要有"被钳"的计数
     enter_remote(router)
     for _ in range(200):
-        router._handle_move(move_event(0, 0, -60, -60))
-    assert router.mode is Mode.REMOTE, "撞到对端左边界不该交接（那是朝向本机的边）"
-    assert router._gx == peer_rect.x, router._gx  # noqa: SLF001
+        router._handle_move(move_event(0, 0, 0, -60))
+    assert router.mode is Mode.REMOTE, "往远离共享边的方向推，不该交接"
     assert router._gy == peer_rect.y, router._gy  # noqa: SLF001
-    assert router.stats["move_clamped"] > 0
+    assert router._gx > peer_rect.x, router._gx  # noqa: SLF001
+    assert router.stats["move_clamped"] > 0, "顶在上边界上还继续推，应该记到钳位计数里"
 
     # 往右下推：y 先顶到 799，然后一直被钳住；x 继续向右走
     enter_remote(router)
@@ -305,6 +373,71 @@ def test_peer_cursor_clamps_in_all_directions():
         router._handle_move(move_event(0, 0, 60, 60))
     assert router._gy == peer_rect.bottom - 1, router._gy  # noqa: SLF001
     assert peer_rect.x <= router._gx < peer_rect.right  # noqa: SLF001
+
+
+def test_shallow_entry_can_still_return():
+    """**回归测试**：只进去了几像素（浅入）也必须能沿原路推回来。
+
+    真机现象（用户原话）："鼠标缓慢靠近边缘，或者先把鼠标移到边缘一会儿、
+    再继续往屏幕外侧移动，就穿不回主机了；只能把鼠标移开（往里）重新触发。"
+
+    机理：进入对端时落点离共享边只有 `warp_inset_px`（8px）。旧实现要求
+    "先深入对端超过 `_ENTRY_EDGE_SLACK`(32px)"才允许原路推回 —— 浅入时这个条件
+    永远不成立，而用户想回来只会**朝外**推、不会先往深里走，于是被无限期卡在
+    共享边上，日志里一个字都没有。
+    """
+    router, _rec = make_router(local=(0, 0, 1920, 1080), peer=(0, 0, 1920, 1080), position="right")
+    enter_remote(router, ratio=0.5)
+    #: 入口点在离共享边 8px 的位置（本机是左边那条边）
+    assert router._distance_from_shared_edge(router.layout.peer_rect_global()) == 8  # noqa: SLF001
+
+    #: 什么都不往里走，直接就往共享边推（每次 10px，几次就到 32px）
+    for _ in range(10):
+        router._handle_move(move_event(0, 0, -10, 0))
+        if router.stats["shared_edge_returned"]:
+            break
+
+    assert router.stats["shared_edge_returned"] >= 1, "浅入之后原路推回也该交回控制权"
+    assert router.mode is Mode.LOCAL
+
+
+def test_return_threshold_is_exactly_peg_return_px():
+    """把"贴边朝外累计多少像素才认账"这个阈值钉死（`_PEG_RETURN_PX`）。
+
+    这个数直接决定手感：太大 → 慢推时要等；太小 → 手抖就可能弹回来。
+    所以断言"**累计量第一次达到阈值的那一帧**才交回"，改常量时这条会立刻红。
+    """
+    from netclip.core.router import _PEG_RETURN_PX  # noqa: PLC0415
+
+    router, _rec = make_router(local=(0, 0, 1920, 1080), peer=(0, 0, 1920, 1080), position="right")
+    enter_remote(router, ratio=0.5)
+
+    crossed_at = None
+    for _ in range(200):
+        before = router._pegged_outward_px  # noqa: SLF001
+        router._handle_move(move_event(0, 0, -1, 0))
+        if router.stats["shared_edge_returned"]:
+            crossed_at = before + 1  # 这一帧刚好往外推了 1px
+            break
+
+    assert crossed_at == _PEG_RETURN_PX, "应当恰好在累计量达到阈值那一帧交回，实际 %r" % (crossed_at,)
+    assert router.mode is Mode.LOCAL
+
+
+def test_jitter_at_the_entry_edge_does_not_bounce_back():
+    """入口处的手抖**不能**被当成"想回来" —— 这是 `_ENTRY_EDGE_SLACK` 的本意。
+
+    手抖的特征是"往外推一点、马上又回到里面"，所以朝外累计量会被清零；
+    只有**持续**朝外推才累积得起来。
+    """
+    router, _rec = make_router(local=(0, 0, 1920, 1080), peer=(0, 0, 1920, 1080), position="right")
+    enter_remote(router, ratio=0.5)
+
+    for _ in range(30):
+        router._handle_move(move_event(0, 0, -6, 0))   # 朝外一点（不到 32px）
+        router._handle_move(move_event(0, 0, 20, 0))   # 马上又往里 —— 计数清零
+        assert router.mode is Mode.REMOTE, "手抖不该把控制权弹回来"
+    assert router.stats["shared_edge_returned"] == 0
 
 
 def test_clamped_move_never_leaves_peer_screen():
@@ -388,15 +521,28 @@ def test_pushing_back_to_the_shared_edge_returns_control():
 
 
 def test_immediate_jitter_after_entry_does_not_bounce_back():
-    """刚进入对端时的一个抖动不能立刻把控制权拿回来。
+    """刚进入对端时**还没推够阈值**的话，不能把控制权拿回来。
 
-    入口点本来就贴在共享边上（`warp_inset_px`），所以"原路返回"的判定必须等
-    用户真的深入对端屏幕之后才生效，否则会在共享边上反复弹跳。
+    入口点本来就贴在共享边上（`warp_inset_px`=8px），所以"原路返回"必须要求用户
+    **持续朝外推够** `_PEG_RETURN_PX` 才算数 —— 阈值之下的那几帧都还得按
+    "人还在对端"处理，否则会在共享边上反复弹跳。
+
+    注意阈值只有 12px，所以"一口气朝外推 25px"是**要**交回的（那是明确意图，
+    见 `test_shallow_entry_can_still_return`）；真正的抖动是"推一点又缩回去"，
+    那会把累计量清零（见 `test_jitter_at_the_entry_edge_does_not_bounce_back`）。
     """
+    from netclip.core.router import _PEG_RETURN_PX  # noqa: PLC0415
+
     router, _rec = make_router(local=(0, 0, 1920, 1080), peer=(0, 0, 1920, 1080), position="right")
     enter_remote(router, ratio=0.5)
-    for _ in range(5):
-        router._handle_move(move_event(0, 0, -5, 0))
+
+    pushed = 0
+    while router._pegged_outward_px < _PEG_RETURN_PX - 1:  # noqa: SLF001
+        router._handle_move(move_event(0, 0, -1, 0))
+        pushed += 1
+        assert pushed < 200, "一直攒不到阈值，说明累计账不对"
+        assert router.mode is Mode.REMOTE, "还没到阈值就不该交回"
+
     assert router.stats["shared_edge_returned"] == 0
     assert router.mode is Mode.REMOTE
 

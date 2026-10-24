@@ -74,7 +74,7 @@ function Get-NetclipListener {
 
         **靠端口而不是靠进程名/命令行。** netclip 可能是以管理员身份运行的，
         那时普通权限的脚本读它的 CommandLine 会得到空串。端口是它自己约定的
-        （input=listen_port，clip/file 各 +1/+2，见 start.ps1），跨权限也能查到。
+        （input=listen_port，clip/file 各 +1/+2），跨权限也能查到。
         这个默认值要和 config.toml 里的 network.listen_port 一致。
     #>
     foreach ($port in 24800, 24801, 24802) {
@@ -117,7 +117,7 @@ if ($listener -ne 0) {
     Write-Warn2 "netclip 正在运行（PID $listener）。"
     Write-Info '  * 正在传输的文件被删掉，这次传输会失败；'
     Write-Info '  * 剪贴板里如果还放着暂存区的文件，删完粘贴会变成"找不到文件"。'
-    Write-Info '  想稳妥就先停掉 netclip（start.bat 选第 3 项），再运行这个脚本。'
+    Write-Info '  想稳妥就先停掉 netclip（运行 uninstall.ps1，或在任务管理器结束 netclip.exe），再运行这个脚本。'
     Write-Host ''
 }
 
@@ -141,5 +141,5 @@ if ($left.Files -eq 0) {
 }
 
 Write-Warn2 ('删掉了 {0}，还有 {1} 个文件没能删除。' -f (Format-Size $freed), $left.Files)
-Write-Info '剩下的多半正被 netclip 占用。先停掉它（start.bat 选第 3 项）再运行一次。'
+Write-Info '剩下的多半正被 netclip 占用。先停掉它（uninstall.ps1 或任务管理器结束 netclip.exe）再运行一次。'
 exit 1

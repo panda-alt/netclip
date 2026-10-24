@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 from ..config import Config
-from ..layout import Rect, ScreenLayout
+from ..layout import Rect, ScreenLayout, normalize_band
 from ..net.manager import NetManager
 from ..protocol import Frame, MsgType
 from ..win import inject
@@ -103,7 +103,11 @@ class Session:
     # ------------------------------------------------------------ 几何
 
     @staticmethod
-    def _build_layout(cfg: Config, peer_screen: Optional[Rect]) -> ScreenLayout:
+    def _build_layout(
+        cfg: Config,
+        peer_screen: Optional[Rect],
+        peer_band: "Any" = None,
+    ) -> ScreenLayout:
         if cfg is None:  # pragma: no cover - 仅防御
             raise ValueError("cfg 不能为空")
         local = cfg.layout.local_screen
@@ -118,10 +122,18 @@ class Session:
             edge_band_px=cfg.layout.edge_band_px,
             warp_inset_px=cfg.layout.warp_inset_px,
             alignment=cfg.layout.alignment,
+            shared_band=cfg.layout.shared_band,
+            peer_band=peer_band,
         )
 
-    def _on_peer_screen(self, screen: Any) -> None:
-        """对端上报分辨率后重建几何。"""
+    def _on_peer_screen(self, screen: Any, band: "Any" = None) -> None:
+        """对端上报分辨率（以及它那边的进出区间）后重建几何。
+
+        **必须幂等**：三条通道各自握手，每条上来都会调一次，内容完全一样。
+        早期这里只比较屏幕矩形，加上 `band` 之后条件变成"有 band 就一定重建"，
+        于是每条通道都重建一次几何（日志里连刷 7 行），纯属浪费 —— 而且在 REMOTE
+        状态下重建几何是没必要的扰动。所以区间也要参与比较。
+        """
         if not isinstance(screen, (list, tuple)) or len(screen) != 4:
             return
         try:
@@ -130,9 +142,20 @@ class Session:
             return
         if rect.w <= 0 or rect.h <= 0:
             return
+
+        band_pair = None
+        if isinstance(band, (list, tuple)) and len(band) == 2:
+            try:
+                band_pair = normalize_band([float(band[0]), float(band[1])])
+            except (TypeError, ValueError):
+                band_pair = None
+
         if self.router is not None and rect == self.layout.peer:
-            return
-        self.layout = self._build_layout(self.cfg, rect)
+            #: 对端没发区间（老版本）时保持现状；发了且与现状一致就什么都不用做
+            if band_pair is None or band_pair == self.layout.peer_band:
+                return
+
+        self.layout = self._build_layout(self.cfg, rect, band)
         if self.router is not None:
             self.router.update_layout(self.layout)
         log.info("对端屏幕已更新: %s", self.layout.describe())
@@ -564,7 +587,7 @@ class Session:
         if self.router is not None:
             self.router.set_peer_ready(state.input_up)
         if state.ready_screen and state.peer_screen:
-            self._on_peer_screen(state.peer_screen)
+            self._on_peer_screen(state.peer_screen, state.peer_band if state.ready_band else None)
         if self.clipboard_sync is not None:
             try:
                 self.clipboard_sync.on_net_state(state)

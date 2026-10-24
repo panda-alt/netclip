@@ -42,9 +42,12 @@ class PeerState:
     peer_version: int = 0
     #: 对端屏幕 [x, y, w, h]；接入后由 layout 使用
     peer_screen: Optional[List[int]] = None
+    #: 对端共享边上允许进出的区间（比例 [lo, hi]）；接入后由 layout 使用
+    peer_band: Optional[List[float]] = None
     #: 对端的摆放认知（对端认为我们在它的哪一侧），仅用于握手一致性校验
     peer_says_position: str = ""
     ready_screen: bool = False
+    ready_band: bool = False
 
     def any_up(self) -> bool:
         return self.input_up or self.clip_up or self.file_up
@@ -114,6 +117,7 @@ class NetManager:
 
         ports = self.cfg.network.ports()
         local_screen = self._effective_local_screen()
+        shared_band = self.cfg.layout.shared_band
         for name in CHANNELS:
             local_port, peer_port = ports[name]
             ch_cfg = ChannelConfig(
@@ -133,6 +137,7 @@ class NetManager:
                 connect_timeout_sec=self.cfg.network.connect_timeout_sec,
                 tcp_keepalive=self.cfg.network.tcp_keepalive,
                 local_screen=local_screen,
+                shared_band=None if shared_band is None else [float(shared_band[0]), float(shared_band[1])],
                 peer_position=self.cfg.layout.peer_position,
                 chain=self.chain,
             )
@@ -224,6 +229,13 @@ class NetManager:
             try:
                 self.state.peer_screen = [int(v) for v in screen]
                 self.state.ready_screen = True
+            except (TypeError, ValueError):
+                pass
+        band = info.get("band")
+        if isinstance(band, (list, tuple)) and len(band) == 2:
+            try:
+                self.state.peer_band = [float(band[0]), float(band[1])]
+                self.state.ready_band = True
             except (TypeError, ValueError):
                 pass
         if info.get("peer_position"):

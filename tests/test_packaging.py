@@ -94,8 +94,7 @@ def test_pyinstaller_command_defaults_to_onedir():
     """**默认必须是目录版。**
 
     `--onefile` 每次启动都往 `%TEMP%\\_MEIxxxxxx` 解压约 11.8 MB；正常退出会清，
-    **被强杀不会**。而 netclip 经常被强杀（`start.bat` 第 3/4 项就是
-    `Stop-Process -Force`）—— 真机上实测堆了 6 个，70.9 MB。
+    **被强杀不会**。而 netclip 经常被强杀 —— 真机上实测堆了 6 个，70.9 MB。
     目录版没有这个问题，而且启动更快。
     """
     cmd = _build_module().pyinstaller_command(onefile=False)
@@ -108,6 +107,19 @@ def test_pyinstaller_command_still_supports_onefile():
     cmd = _build_module().pyinstaller_command(onefile=True)
     assert "--onefile" in cmd
     assert "--onedir" not in cmd
+
+
+def test_uiaccess_is_opt_in_only():
+    """`--uac-uiaccess` 必须**默认关着**，只有显式 `--uiaccess` 才加。
+
+    理由：UIAccess 要签名 + 放在 Program Files 才生效（见
+    `pyinstaller_command` 的说明）。默认打开的话，用户拿到的 exe 会带一个
+    永远生效不了的清单，排查起来只会更糊涂。
+    """
+    module = _build_module()
+    assert "--uac-uiaccess" not in module.pyinstaller_command(onefile=False)
+    assert "--uac-uiaccess" not in module.pyinstaller_command(onefile=True)
+    assert "--uac-uiaccess" in module.pyinstaller_command(onefile=False, uiaccess=True)
 
 
 def test_build_script_has_the_flags_that_matter():

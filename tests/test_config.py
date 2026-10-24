@@ -159,6 +159,26 @@ def test_bad_alignment():
     _expect_error({"layout": {"alignment": "middle"}}, "layout.alignment")
 
 
+def test_shared_band_default_and_parsing():
+    """`shared_band` 没配时是 None（= 整条边），配了就按 [lo, hi] 解析。"""
+    assert from_dict({}).layout.shared_band is None
+    assert tuple(from_dict({"layout": {"shared_band": [0.1, 0.9]}}).layout.shared_band) == (0.1, 0.9)
+    assert tuple(from_dict({"layout": {"shared_band": [0, 1]}}).layout.shared_band) == (0.0, 1.0)
+
+
+def test_bad_shared_band():
+    """区间写错必须报出字段路径，而不是悄悄用一个诡异的几何。
+
+    规则：`0 <= lo < hi <= 1`，且跨度 >= 0.2（太窄会把共享边变成针眼）。
+    """
+    _expect_error({"layout": {"shared_band": [0.9, 0.1]}}, "layout.shared_band")
+    _expect_error({"layout": {"shared_band": [-0.5, 0.5]}}, "layout.shared_band")
+    _expect_error({"layout": {"shared_band": [0.0, 1.5]}}, "layout.shared_band")
+    _expect_error({"layout": {"shared_band": [0.4, 0.5]}}, "layout.shared_band")
+    _expect_error({"layout": {"shared_band": [0.0]}}, "layout.shared_band")
+    _expect_error({"layout": {"shared_band": ["a", "b"]}}, "layout.shared_band")
+
+
 def test_bad_port_range():
     _expect_error({"network": {"listen_port": 70000}}, "network.listen_port")
 
