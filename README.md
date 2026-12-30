@@ -2,6 +2,22 @@
 
 通过局域网共享两台 Windows 电脑的键鼠，同步剪贴板和文件。当前版本使用 Rust 构建，支持 Windows 10/11 x64。
 
+## 与同类软件对比
+
+| | netclip | [Deskflow](https://github.com/deskflow/deskflow)（Synergy 开源延续版） | [Mouse without Borders](https://learn.microsoft.com/zh-cn/windows/powertoys/mouse-without-borders)（PowerToys） |
+|---|---|---|---|
+| 剪贴板文字同步 | 🟢 | 🟢 | 🟢 |
+| 保留Word 格式 | 🟢 | 🔴 仅纯文本 | 🔴 仅纯文本 |
+| MathType 公式 | 🟢 可编辑公式 | 🔴 | 🔴 |
+| PPT 形状 | 🟡 形状退化为图片，形状内文字可正常粘贴 | 🔴 | 🔴 |
+| 多文件复制粘贴 | 🟢 任意数量，大小上限可配置 | 🟡 仅实验性单文件拖放 | 🟡 仅单文件且有 100MB 上限 |
+| 稳定性 | 🟢 断线自动重连 | 🟡 输入稳定；图片和大剪贴板有较多失效反馈（[#7255](https://github.com/deskflow/deskflow/issues/7255)、[讨论 #9395](https://github.com/deskflow/deskflow/discussions/9395)） | 🟡 有剪贴板用一段时间后失效、需重启服务的用户反馈（[PowerToys #30259](https://github.com/microsoft/PowerToys/issues/30259)） |
+| 典型内存占用 | 🟢 ~14 MB（本机实测，空闲常驻） | 🟢 数十 MB（单进程） | 🟡 多进程合计常超 100 MB，偶发内存泄漏反馈（[PowerToys #43581](https://github.com/microsoft/PowerToys/issues/43581)） |
+| 跨平台兼容性 | 🟡 仅 Windows | 🟢 Windows / macOS / Linux（Wayland 支持有限） | 🟡 仅 Windows |
+| UAC 界面兼容性 | 🟡 需提权并关闭安全桌面 | 🟡 需提权并关闭安全桌面（[#8611](https://github.com/deskflow/deskflow/issues/8611)） | 🟢 可操作 UAC 弹窗（以系统服务运行） |
+
+🟢 支持 ｜ 🟡 部分支持 / 需配置 ｜ 🔴 不支持
+
 ## 功能
 
 - 将光标移到屏幕边缘即可切换到另一台电脑，键盘输入随光标切换。
