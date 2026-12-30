@@ -30,3 +30,11 @@ desktop.ini
 *.pfx
 *.p12
 *.key
+
+# 旧 Python 版安装、清理和打包入口仅保留在本地
+/install.ps1
+/uninstall.ps1
+/clean.ps1
+/clean.bat
+/tools/build_exe.py
+/tools/fix_ps1_encoding.py
