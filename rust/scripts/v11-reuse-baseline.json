@@ -1,0 +1,8 @@
+{
+  "files": {
+    "netclip-settings.exe": "466599D7ED4F8E5A22A173B9C1B88A7732631FCA9B8D7EEDA6F19F63CE392593",
+    "netclip.exe": "4CBDEF059BF81570F0217B1E07752411C21F7D4B84BD8AED2B2CE61F0B3729D3"
+  },
+  "note": "Recorded during 1.12 license-only release. This is a reuse guard, not a historical v11 build attestation.",
+  "sourceFingerprint": "A7AD05A63F3D745E4E15BA8A177EA642206D18D92178630B63473401A1B6B035"
+}

@@ -1,0 +1,10 @@
+[workspace]
+members = ["crates/netclip-core", "crates/netclip-input", "crates/netclip-runtime", "crates/netclip-transfer", "crates/netclip-app"]
+resolver = "2"
+
+[profile.release]
+lto = "thin"
+strip = true
+
+
+
