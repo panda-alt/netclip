@@ -134,8 +134,8 @@ share_keyboard = true
 # 是否转发音量/播放等媒体键。默认 false，避免误触对端的播放器。
 forward_media_keys = false
 
-# 输入后端。auto = 有编译好的 netclip_native.dll 就用它，否则用纯 Python 实现。
-# python = 强制用纯 Python（便于排查）；native = 强制用 DLL（缺失则报错）。
+# 输入后端。auto 和 native 均使用 Rust 的 Windows 键鼠实现。
+# 旧配置中的 python 值会在加载时迁移为 native。
 backend = "auto"
 
 # 这些组合键**永不转发**，永远在本机生效。防止把自己锁在对端、
@@ -247,14 +247,14 @@ forward_all = true
 #   * `Link Source` 系列**绝不能排除** —— 少了它们对端 OLE 连可用的东西都没有，
 #     粘贴菜单直接变灰（连图片都粘不了）。
 #
-#   三组真机 A/B（同一个剪贴板，两台各跑一次 tools/clip_probe.py）：
+#   历史版本三组真机 A/B 记录（同一个剪贴板）：
 #
 #     排除                                     接收端格式数  结果
 #     DataObject + Ole Private Data + Link Source*   13     菜单灰，完全粘不了
 #     一条不排                                        18     能粘，但退成图片
 #     DataObject + Ole Private Data（本默认）         16     能粘，可编辑对象
 #
-#   UU远程（GameViewer.exe）的行为就是最后一组：它收到的 16 种格式里，除了这两个
+#   历史对照中，UU远程（GameViewer.exe）收到的 16 种格式里，除了这两个
 #   之外其余全部逐字节一致，而且枚举顺序和源端完全一致。
 exclude = [
     "^DataObject$",
@@ -314,8 +314,8 @@ inline_html_refs = true
 #   它的剪贴板有所有者窗口。
 #
 #   现状：**本机实测不成功** —— `OleSetClipboard` 报 `CLIPBRD_E_CANT_CLOSE`，而且
-#   会把剪贴板清空（接管后只剩 `DataObject`）。所以代码里带了"格式变少就回滚"的自检，
-#   但在真机上证明有用之前不默认打开。
+#   会把剪贴板清空（接管后只剩 `DataObject`）。Rust 版在接管失败且仍拥有剪贴板时
+#   尝试恢复写入的格式。该选项默认关闭。
 ole_finish = false
 
 # 允许同步的私有格式名白名单（正则）。留空 = 不加额外限制。
@@ -372,15 +372,11 @@ backups = 3
 # -----------------------------------------------------------------------------
 # 调试开关
 # -----------------------------------------------------------------------------
-# 这里原先有一个 [debug] 段（鼠标追踪 CSV、每秒输入诊断、整条链路的逐条日志）。
-# 那三个模块在精简时被删掉了，**这个段现在不再被读取** —— 段名留着只是为了
-# 不让已经写过 [debug] 的旧配置直接报"未知的配置段"。
-#
-# 要排查输入 / 鼠标问题，用这些自检（见 README 的"自检工具"）：
-#   python -m netclip.selftest loop --seconds 10   # 连通性，但不转发输入（最安全）
-#   python -m netclip.selftest warpguard           # "鼠标被吸住高频抖动、推不动"
-#   python -m netclip.selftest inject              # 注入有没有被误判成本机输入
-#   python -m netclip.selftest keys --seconds 8    # 每个键的原始 vk / 扫描码
-#   python -m netclip.selftest hooks --seconds 5   # 钩子装了没、回调耗时
-#
+# Rust 后台提供以下离线检查和诊断命令。
+#   netclip.exe --check          检查配置
+#   netclip.exe --diagnostics    查看配置、权限和自启状态
+#   netclip.exe --selftest       检查认证和协议
+#   netclip.exe --clip-probe     列出当前剪贴板格式及大小
+# 使用 --config PATH 指定配置文件。剪贴板探测会读取当前剪贴板。
+
 # 按键级别的诊断在 [input] 段的 debug_keys（那个**仍然有效**）。

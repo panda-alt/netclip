@@ -36,5 +36,11 @@ desktop.ini
 /uninstall.ps1
 /clean.ps1
 /clean.bat
-/tools/build_exe.py
-/tools/fix_ps1_encoding.py
+/tools/
+
+/tests/
+/netclip/
+
+# 旧 Python 版资源和使用文档仅保留在本地
+/assets/netclip.ico
+/doc/readme_advance.md
